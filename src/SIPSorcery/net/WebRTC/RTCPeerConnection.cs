@@ -162,6 +162,15 @@ namespace SIPSorcery.Net
         /// </summary>
         public RTCDtlsFingerprint RemotePeerDtlsFingerprint { get; private set; }
 
+        /// <summary>
+        /// The fingerprint of the certificate the remote peer actually presented in the DTLS handshake,
+        /// computed from that certificate after it matched <see cref="RemotePeerDtlsFingerprint"/>.
+        /// Captured once, when the handshake succeeds; null until then. Unlike
+        /// <see cref="RemotePeerDtlsFingerprint"/>, a later setRemoteDescription (renegotiation) never
+        /// changes it, so it is the value to bind application-level authentication to (SpawnDev.Swarm).
+        /// </summary>
+        public RTCDtlsFingerprint VerifiedRemoteDtlsFingerprint { get; private set; }
+
         public string DtlsCertificateSignatureAlgorithm { get; private set; } = string.Empty;
 
         public bool IsDtlsNegotiationComplete { get; private set; } = false;
@@ -1779,6 +1788,10 @@ namespace SIPSorcery.Net
                 else
                 {
                     logger.LogDebug("RTCPeerConnection remote certificate fingerprint matched expected value of {RemoteFingerprintValue} for {RemoteFingerprintAlgorithm}.", remoteFingerprint.value, remoteFingerprint.algorithm);
+
+                    // Computed from the certificate DTLS verified, not copied from the SDP, so a later
+                    // renegotiation that rewrites RemotePeerDtlsFingerprint cannot change it.
+                    VerifiedRemoteDtlsFingerprint = remoteFingerprint;
 
                     SetGlobalSecurityContext(dtlsHandle.ProtectRTP,
                         dtlsHandle.UnprotectRTP,
