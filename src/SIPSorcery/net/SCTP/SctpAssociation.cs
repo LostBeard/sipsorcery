@@ -1,4 +1,4 @@
-﻿//-----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------
 // Filename: SctpAssociation.cs
 //
 // Description: Represents an SCTP Association.
@@ -714,12 +714,17 @@ namespace SIPSorcery.Net
         {
             if (!_wasAborted)
             {
-                _wasAborted = true;
-                bool tBit = _remoteVerificationTag != 0;
+                // SpawnDev: two upstream bugs meant no ABORT ever left this stack.
+                // 1. _wasAborted was set BEFORE SendChunk, and SendChunk sends nothing once it is set. Send first.
+                // 2. The T bit was set whenever the peer's tag was known. RFC 4960 8.5.1: T is set only when the sender has
+                //    no TCB and reflects the receiver's tag back; with a TCB the packet carries the peer's tag and T is clear.
+                //    A strict receiver (usrsctp in every browser) discards an ABORT whose T bit and tag disagree.
+                bool tBit = _remoteVerificationTag == 0;
                 var abortChunk = new SctpAbortChunk(tBit);
                 abortChunk.AddErrorCause(errorCause);
 
                 SendChunk(abortChunk);
+                _wasAborted = true;
 
                 OnAborted?.Invoke(errorCause.CauseCode.ToString());
 

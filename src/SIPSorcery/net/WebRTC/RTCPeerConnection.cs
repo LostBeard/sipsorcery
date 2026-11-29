@@ -1,4 +1,4 @@
-﻿//-----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------
 // Filename: RTCPeerConnection.cs
 //
 // Description: Represents a WebRTC RTCPeerConnection.
@@ -814,6 +814,22 @@ namespace SIPSorcery.Net
             {
                 logger.LogDebug("Peer connection closed with reason {Reason}.", reason != null ? reason : "<none>");
 
+                // SpawnDev: tell the remote BEFORE tearing down the transport. Upstream closed ICE and DTLS first and only then
+                // called sctp.Close(), so its SHUTDOWN never left and the remote's data channels stayed "open" until ICE failed
+                // (~20 s). An ABORT needs no reply, so it is the right signal on a transport that is about to go away; the remote
+                // closes its data channels on receipt (OnSctpTerminatedByRemote).
+                try
+                {
+                    if (sctp?.state == RTCSctpTransportState.Connected)
+                    {
+                        sctp.RTCSctpAssociation.Abort(new SctpErrorUserInitiatedAbort { AbortReason = reason ?? NORMAL_CLOSE_REASON });
+                    }
+                }
+                catch (Exception excp)
+                {
+                    logger.LogWarning(excp, "Sending SCTP ABORT on close failed. {ErrorMessage}", excp.Message);
+                }
+
                 // Close all DataChannels
                 if (DataChannels?.Count > 0)
                 {
@@ -1535,11 +1551,36 @@ namespace SIPSorcery.Net
                 sctp.RTCSctpAssociation.OnDataChannelData += OnSctpAssociationDataChunk;
                 sctp.RTCSctpAssociation.OnDataChannelOpened += OnSctpAssociationDataChannelOpened;
                 sctp.RTCSctpAssociation.OnNewDataChannel += OnSctpAssociationNewDataChannel;
+                sctp.RTCSctpAssociation.OnAbortReceived += reason => OnSctpTerminatedByRemote($"ABORT ({reason})");
+                sctp.RTCSctpAssociation.OnAssociationStateChanged += assocState =>
+                {
+                    if (assocState == SctpAssociationState.ShutdownAckSent) OnSctpTerminatedByRemote("SHUTDOWN");
+                };
 
                 // Create new SCTP streams for any outstanding data channel requests.
                 foreach (var dataChannel in _dataChannels.ActivatePendingChannels())
                 {
                     OpenDataChannel(dataChannel);
+                }
+            }
+        }
+
+        /// <summary>
+        /// SpawnDev: the remote ended the SCTP association (ABORT, or SHUTDOWN, which browsers and this fork send when a peer
+        /// connection closes). Every data channel is now dead, so close each one and raise its onclose, as browsers do.
+        /// Upstream ignored both, leaving channels "open" and sends silently failing until ICE timed out.
+        /// </summary>
+        private void OnSctpTerminatedByRemote(string why)
+        {
+            logger.LogDebug("SCTP association ended by the remote peer: {Why}. Closing data channels.", why);
+            if (DataChannels?.Count > 0)
+            {
+                foreach (var dc in DataChannels.ToList())
+                {
+                    if (dc != null && dc.readyState != RTCDataChannelState.closed)
+                    {
+                        dc.close();
+                    }
                 }
             }
         }
@@ -1820,6 +1861,9 @@ namespace SIPSorcery.Net
 
                 // No point keeping the SCTP association open if there is no DTLS transport available.
                 sctp?.Close();
+
+                // SpawnDev: the data channels are dead too; upstream left them "open" until ICE failed (~20 s).
+                OnSctpTerminatedByRemote("DTLS close_notify");
             }
             else
             {
