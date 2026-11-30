@@ -37,6 +37,12 @@ namespace SIPSorcery.Net
         private IDtlsSrtpPeer _connection;
 
         private ConcurrentQueue<byte[]> _data = new ConcurrentQueue<byte[]>();
+
+        // One release per enqueued datagram, so Receive blocks until data arrives instead of polling. It used to sleep 25 ms whenever the
+        // queue was empty: every packet that arrived on an idle or drained connection waited up to ~30 ms before SCTP saw it, which
+        // capped a flow-controlled data channel at a few MB/s and added that latency to every small message (SpawnDev.Swarm
+        // Bench_BulkThroughput investigation, 2026-11-30).
+        private readonly System.Threading.SemaphoreSlim _dataAvailable = new System.Threading.SemaphoreSlim(0);
         private Certificate _peerCertificate;
 
         public DatagramTransport Transport { get; internal set; }
@@ -113,6 +119,7 @@ namespace SIPSorcery.Net
         public void WriteToRecvStream(byte[] buffer)
         {
             _data.Enqueue(buffer);
+            _dataAvailable.Release();
         }
 
         public void Close()
@@ -127,24 +134,17 @@ namespace SIPSorcery.Net
 
         public int Receive(byte[] buf, int off, int len, int waitMillis)
         {
-            long t = 0;
-            while(true)
+            // Each datagram was released once when it was queued; taking the release first keeps the count equal to the queue length.
+            if (!_dataAvailable.Wait(waitMillis))
             {
-                if (_data.TryDequeue(out var data))
-                {
-                    Buffer.BlockCopy(data, 0, buf, off, data.Length);
-                    return data.Length;
-                }
-                else
-                {
-                    System.Threading.Thread.Sleep(25);
-                    t += 25;
-                    if (t > waitMillis)
-                    {
-                        return -1;
-                    }
-                }
+                return DTLS_RETRANSMISSION_CODE; // timed out, as before (-1)
             }
+            if (_data.TryDequeue(out var data))
+            {
+                Buffer.BlockCopy(data, 0, buf, off, data.Length);
+                return data.Length;
+            }
+            return DTLS_RETRANSMISSION_CODE;
         }
 
         public void Send(byte[] buf, int off, int len)
