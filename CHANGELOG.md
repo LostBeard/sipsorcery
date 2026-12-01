@@ -6,6 +6,18 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
+## [10.0.16] - SpawnDev fork - 2026-12-01
+
+### Security
+- `TurnServer`: Refresh, CreatePermission and ChannelBind are authenticated the same way as Allocate. A missing
+  MESSAGE-INTEGRITY gets 401 with REALM and NONCE, a USERNAME the key resolver refuses gets 401, and failed integrity gets 401.
+  A USERNAME other than the one the allocation was created with gets 441 Wrong Credentials (RFC 8656 Section 5). Before, only
+  Allocate was checked, and the others succeeded unsigned, so a client could keep a relay alive forever after its credentials
+  expired or a gating resolver (SpawnDev.RTC.Server's TrackerGatedResolver) stopped accepting them. Found by Geordi in review.
+- `TurnServer`: a Refresh LIFETIME is capped. The new `TurnServerConfig.MaxLifetimeSeconds` defaults to 3600, matching coturn's
+  max-allocate-lifetime. The grant is max(default, min(requested, max)) per RFC 8656 Section 7.2.
+- `TurnAllocation.Username` records the username the allocation was made with.
+
 ## [10.0.11] - SpawnDev fork - 2026-11-03
 
 ### Added

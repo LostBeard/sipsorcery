@@ -82,6 +82,13 @@ namespace SIPSorcery.Net
         public int DefaultLifetimeSeconds { get; set; } = 600;
 
         /// <summary>
+        /// The longest lifetime a client may ask for in a Refresh, in seconds (RFC 8656 Section 7.2: the server caps the
+        /// requested LIFETIME). Default 3600, coturn's <c>max-allocate-lifetime</c>. A value below
+        /// <see cref="DefaultLifetimeSeconds"/> is treated as <see cref="DefaultLifetimeSeconds"/>.
+        /// </summary>
+        public int MaxLifetimeSeconds { get; set; } = 3600;
+
+        /// <summary>
         /// Optional: per-request HMAC-SHA1 key resolver for ephemeral / rotating /
         /// REST-API-issued credentials (RFC 8489 Section 9.2, the "TURN REST API"
         /// pattern used by Twilio, Cloudflare, coturn's <c>--use-auth-secret</c>).
@@ -148,6 +155,12 @@ namespace SIPSorcery.Net
 
         /// <summary>When this allocation expires (UTC).</summary>
         public DateTime Expiry { get; set; }
+
+        /// <summary>
+        /// The USERNAME the allocation was created with. Refresh, CreatePermission and ChannelBind must be authenticated with
+        /// the same one (RFC 8656 Section 5: otherwise 441 Wrong Credentials).
+        /// </summary>
+        public string Username { get; set; }
 
         /// <summary>
         /// Installed permissions: peer IP address → expiry time.
@@ -612,6 +625,8 @@ namespace SIPSorcery.Net
 
                 case STUNMessageTypesEnum.Refresh:
                     {
+                        var denied = AuthenticateExisting(msg, rawBytes, clientId, hmacKey, allocation, STUNMessageTypesEnum.RefreshErrorResponse);
+                        if (denied != null) { _ = sendResponse(denied.ToByteBuffer(null, false)); break; }
                         var response = HandleRefresh(msg, clientId, ref allocation);
                         var bytes = hmacKey != null
                             ? response.ToByteBuffer(hmacKey, true)
@@ -622,6 +637,8 @@ namespace SIPSorcery.Net
 
                 case STUNMessageTypesEnum.CreatePermission:
                     {
+                        var denied = AuthenticateExisting(msg, rawBytes, clientId, hmacKey, allocation, STUNMessageTypesEnum.CreatePermissionErrorResponse);
+                        if (denied != null) { _ = sendResponse(denied.ToByteBuffer(null, false)); break; }
                         var response = HandleCreatePermission(msg, allocation);
                         var bytes = hmacKey != null
                             ? response.ToByteBuffer(hmacKey, true)
@@ -632,6 +649,8 @@ namespace SIPSorcery.Net
 
                 case STUNMessageTypesEnum.ChannelBind:
                     {
+                        var denied = AuthenticateExisting(msg, rawBytes, clientId, hmacKey, allocation, STUNMessageTypesEnum.ChannelBindErrorResponse);
+                        if (denied != null) { _ = sendResponse(denied.ToByteBuffer(null, false)); break; }
                         var response = HandleChannelBind(msg, allocation);
                         var bytes = hmacKey != null
                             ? response.ToByteBuffer(hmacKey, true)
@@ -726,6 +745,55 @@ namespace SIPSorcery.Net
         }
 
 #nullable enable
+        /// <summary>
+        /// Authenticates a request that acts on an existing allocation (Refresh, CreatePermission, ChannelBind) the way
+        /// Allocate is authenticated: MESSAGE-INTEGRITY must be present (else 401 with REALM and NONCE), the USERNAME must
+        /// resolve to a key (else 401: unknown, expired, or a resolver such as a tracker gate refusing it now), the integrity
+        /// must verify (else 401), and the USERNAME must be the one the allocation was made with (else 441). Returns the
+        /// error response to send, or null when the request may proceed. Without this, a client could keep a relay forever
+        /// after its credentials expired or its gate closed, by refreshing it.
+        /// </summary>
+        private STUNMessage? AuthenticateExisting(STUNMessage request, byte[] rawBytes, string clientId, byte[]? hmacKey,
+            TurnAllocation? allocation, STUNMessageTypesEnum errorType)
+        {
+            STUNMessage Error(int code, string reason, bool challenge)
+            {
+                var err = new STUNMessage(errorType);
+                err.Header.TransactionId = request.Header.TransactionId;
+                err.Attributes.Add(BuildErrorCodeAttribute(code, reason));
+                if (challenge)
+                {
+                    err.Attributes.Add(new STUNAttribute(STUNAttributeTypesEnum.Realm, Encoding.UTF8.GetBytes(_config.Realm)));
+                    err.Attributes.Add(new STUNAttribute(STUNAttributeTypesEnum.Nonce, Encoding.UTF8.GetBytes(GenerateNonce())));
+                }
+                return err;
+            }
+
+            if (!request.Attributes.Any(a => a.AttributeType == STUNAttributeTypesEnum.MessageIntegrity))
+                return Error(401, "Unauthorized", true);
+            if (hmacKey == null)
+            {
+                logger.LogWarning("TURN {Type}: no HMAC key resolved for {Client} (unknown, expired or refused username).", request.Header.MessageType, clientId);
+                return Error(401, "Unauthorized", true);
+            }
+            if (!VerifyMessageIntegrity(rawBytes, hmacKey))
+            {
+                logger.LogWarning("TURN {Type}: integrity check failed from {Client}.", request.Header.MessageType, clientId);
+                return Error(401, "Unauthorized", true);
+            }
+            if (allocation?.Username != null)
+            {
+                var usernameAttr = request.Attributes.FirstOrDefault(a => a.AttributeType == STUNAttributeTypesEnum.Username);
+                var username = usernameAttr?.Value == null ? null : Encoding.UTF8.GetString(usernameAttr.Value);
+                if (!string.Equals(username, allocation.Username, StringComparison.Ordinal))
+                {
+                    logger.LogWarning("TURN {Type}: username differs from the allocation's for {Client}.", request.Header.MessageType, clientId);
+                    return Error(441, "Wrong Credentials", false);
+                }
+            }
+            return null;
+        }
+
         private (STUNMessage response, bool needsAuth) HandleAllocate(
             STUNMessage request,
             byte[] rawBytes,
@@ -802,6 +870,8 @@ namespace SIPSorcery.Net
                 RelaySocket = relaySocket,
                 RelayEndPoint = relayEndpoint,
                 Expiry = DateTime.UtcNow.AddSeconds(_config.DefaultLifetimeSeconds),
+                Username = request.Attributes.FirstOrDefault(a => a.AttributeType == STUNAttributeTypesEnum.Username)?.Value is { } un
+                    ? Encoding.UTF8.GetString(un) : null,
                 TcpStream = tcpStream,
                 UdpClientEndPoint = udpClientEndPoint,
                 UdpControlSocket = udpControlSocket,
@@ -858,6 +928,13 @@ namespace SIPSorcery.Net
             {
                 lifetime = (uint)((lifetimeAttr.Value[0] << 24) | (lifetimeAttr.Value[1] << 16) |
                                   (lifetimeAttr.Value[2] << 8) | lifetimeAttr.Value[3]);
+            }
+
+            if (lifetime != 0)
+            {
+                // RFC 8656 Section 7.2: the smaller of the requested and the server's maximum, but not below the default.
+                var max = (uint)Math.Max(_config.MaxLifetimeSeconds, _config.DefaultLifetimeSeconds);
+                lifetime = Math.Max((uint)_config.DefaultLifetimeSeconds, Math.Min(lifetime, max));
             }
 
             if (lifetime == 0)
