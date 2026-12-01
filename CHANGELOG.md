@@ -6,6 +6,20 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
+## [10.0.20] - SpawnDev fork - 2026-12-01
+
+### Fixed
+- Intermittent ICE failure between two desktop agents (SpawnDev.Swarm PLAN item 2a; about 1 in 5 full Swarm gates).
+  - `UpdateChecklist` sets a remote candidate's destination end point and only then takes `_checklistLock` to add its
+    checklist entry. A binding request from that candidate arriving in between matched the candidate but no entry, and got a
+    binding ERROR response.
+  - The requester treats an error as fatal for the pair. With a single host pair its ICE failed and its check timer stopped,
+    while the other side's own check succeeded, so a 20 s "data channels did not open".
+  - Captured with 10.0.19's diagnostics: controlling side "timer ticks 5", one check sent, never a success.
+  - Now such a request gets its checklist entry made on the spot and a success response (RFC 8445 7.3).
+  - Test `DesktopIceTests.IceResponder_RequestFromKnownCandidateBeforeItsEntry_GetsSuccess` holds the window open
+    deterministically. It is red without the fix (BindingErrorResponse).
+
 ## [10.0.19] - SpawnDev fork - 2026-12-01
 
 ### Added

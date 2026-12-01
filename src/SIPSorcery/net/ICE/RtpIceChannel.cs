@@ -2121,6 +2121,36 @@ namespace SIPSorcery.Net
 
                     if (matchingChecklistEntry == null)
                     {
+                        // SpawnDev fix (Swarm PLAN 2a): the request comes from a KNOWN remote candidate whose checklist entry is not
+                        // made yet. UpdateChecklist sets the candidate's destination end point (what matched above) and only then
+                        // takes _checklistLock to add the entry, so a check arriving in between landed here and got a binding ERROR.
+                        // The requester treats an error as fatal for the pair: with one host pair its ICE failed and its check timer
+                        // stopped, while this side's own check succeeded (an intermittent 20 s "data channels did not open").
+                        // RFC 8445 7.3: a request that passes the integrity check gets a success response, so make the entry now
+                        // (AddChecklistEntry drops the later duplicate from UpdateChecklist).
+                        var knownCandidate = _remoteCandidates?.FirstOrDefault(x => x.IsEquivalentEndPoint(RTCIceProtocol.udp, remoteEndPoint));
+                        var localForEntry = wasRelayed ? _relayChecklistCandidate : _localChecklistCandidate;
+                        if (knownCandidate != null && localForEntry != null)
+                        {
+                            ChecklistEntry entry = new ChecklistEntry(localForEntry, knownCandidate, IsController);
+                            entry.State = ChecklistEntryState.Waiting;
+                            if (wasRelayed)
+                            {
+                                entry.TurnPermissionsRequestSent = 1;
+                                entry.TurnPermissionsResponseAt = DateTime.Now;
+                            }
+                            AddChecklistEntry(entry);
+                            lock (_checklistLock)
+                            {
+                                matchingChecklistEntry = _checklist.Where(x => x.RemoteCandidate.IsEquivalentEndPoint(RTCIceProtocol.udp, remoteEndPoint) &&
+                                    (!wasRelayed || x.LocalCandidate.type == RTCIceCandidateType.relay)).FirstOrDefault();
+                                _checklist.Sort();
+                            }
+                        }
+                    }
+
+                    if (matchingChecklistEntry == null)
+                    {
                         logger.LogWarning("ICE RTP channel STUN request matched a remote candidate but NOT a checklist entry.");
                         STUNMessage stunErrResponse = new STUNMessage(STUNMessageTypesEnum.BindingErrorResponse);
                         stunErrResponse.Header.TransactionId = bindingRequest.Header.TransactionId;

@@ -74,9 +74,9 @@
     <RepositoryType>git</RepositoryType>
     <RepositoryBranch>master</RepositoryBranch>
     <PackageTags>SIP WebRTC VoIP RTP SDP STUN ICE SIPSorcery SpawnDev Fork</PackageTags>
-    <PackageReleaseNotes>v10.0.19 (SpawnDev fork): ICE diagnostics that never reset (timer ticks, total checks, last success, nomination, controlling side). See CHANGELOG.md.</PackageReleaseNotes>
+    <PackageReleaseNotes>v10.0.20 (SpawnDev fork): fix an intermittent ICE failure (a check from a known candidate before its checklist entry got a binding error). See CHANGELOG.md.</PackageReleaseNotes>
     <NeutralLanguage>en</NeutralLanguage>
-    <Version>10.0.19</Version>
+    <Version>10.0.20</Version>
     <!-- AssemblyVersion / FileVersion derive from Version. They were pinned to 10.0.10 by hand and went stale:
          10.0.11 and 10.0.12 shipped reporting 10.0.10 (found 2026-11-29 in a nuget.org consumer check). -->
     <!-- AssemblyName stays as default (SIPSorcery) - matches upstream so source code
