@@ -259,6 +259,15 @@ namespace SIPSorcery.Net
         private readonly byte[] _hmacKey;
         private readonly IPAddress _relayAddress;
 
+        // Live allocations by relay port, so data addressed to one of this server's own relayed addresses
+        // (RelayAddress:port) is delivered internally (see TryRelayInternally). Entries are validated on lookup.
+        private readonly ConcurrentDictionary<int, TurnAllocation> _allocationsByRelayPort = new ConcurrentDictionary<int, TurnAllocation>();
+
+        // One write lock per TCP control stream: responses and relayed data (now also from other allocations' threads,
+        // via internal delivery) are written to the same stream, and interleaved writes would corrupt the framing.
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<NetworkStream, SemaphoreSlim> _tcpWriteLocks =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<NetworkStream, SemaphoreSlim>();
+
         private TcpListener _tcpListener;
         private UdpClient _udpSocket;
         private Timer _cleanupTimer;
@@ -470,8 +479,14 @@ namespace SIPSorcery.Net
 
         private static async Task SendTcpResponseAsync(NetworkStream stream, byte[] data)
         {
-            await stream.WriteAsync(data, 0, data.Length).ConfigureAwait(false);
-            await stream.FlushAsync().ConfigureAwait(false);
+            var writeLock = _tcpWriteLocks.GetValue(stream, _ => new SemaphoreSlim(1, 1));
+            await writeLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                await stream.WriteAsync(data, 0, data.Length).ConfigureAwait(false);
+                await stream.FlushAsync().ConfigureAwait(false);
+            }
+            finally { writeLock.Release(); }
         }
 
         private static async Task<bool> ReadExactAsync(NetworkStream stream, byte[] buffer, int offset, int count)
@@ -878,6 +893,7 @@ namespace SIPSorcery.Net
             };
 
             _allocations[clientId] = allocation;
+            _allocationsByRelayPort[relayEndpoint.Port] = allocation;
 
             // Start relaying UDP → client
             _ = RelayUdpToClientAsync(allocation);
@@ -1054,7 +1070,8 @@ namespace SIPSorcery.Net
 
             try
             {
-                allocation.RelaySocket.Send(dataAttr.Value, dataAttr.Value.Length, peerEndpoint);
+                if (!TryRelayInternally(allocation, peerEndpoint, dataAttr.Value))
+                    allocation.RelaySocket.Send(dataAttr.Value, dataAttr.Value.Length, peerEndpoint);
             }
             catch (Exception ex)
             {
@@ -1070,7 +1087,8 @@ namespace SIPSorcery.Net
             {
                 try
                 {
-                    allocation.RelaySocket.Send(data, data.Length, peer);
+                    if (!TryRelayInternally(allocation, peer, data))
+                        allocation.RelaySocket.Send(data, data.Length, peer);
                 }
                 catch (Exception ex)
                 {
@@ -1097,33 +1115,7 @@ namespace SIPSorcery.Net
                     catch (ObjectDisposedException) { break; }
                     catch (SocketException) { break; }
 
-                    var senderIp = result.RemoteEndPoint.Address.ToString();
-                    var senderKey = result.RemoteEndPoint.ToString();
-
-                    // Enforce permissions: drop if sender IP not permitted (RFC 5766 Section 8)
-                    if (!HasPermission(allocation, senderIp))
-                    {
-                        logger.LogDebug("TURN relay dropped packet from {Sender}: no permission.", senderKey);
-                        continue;
-                    }
-
-                    // Try to send as ChannelData if there's a binding
-                    if (allocation.ReverseChannelBindings.TryGetValue(senderKey, out var channelNum))
-                    {
-                        var channelData = BuildChannelData(channelNum, result.Buffer);
-                        await SendToClientAsync(allocation, channelData).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        // Send as DataIndication
-                        var indication = new STUNMessage(STUNMessageTypesEnum.DataIndication);
-                        indication.AddXORPeerAddressAttribute(
-                            result.RemoteEndPoint.Address, result.RemoteEndPoint.Port);
-                        indication.Attributes.Add(new STUNAttribute(
-                            STUNAttributeTypesEnum.Data, result.Buffer));
-                        var bytes = indication.ToByteBuffer(null, false);
-                        await SendToClientAsync(allocation, bytes).ConfigureAwait(false);
-                    }
+                    await DeliverFromPeerAsync(allocation, result.RemoteEndPoint, result.Buffer).ConfigureAwait(false);
                 }
             }
             catch (Exception ex)
@@ -1133,13 +1125,65 @@ namespace SIPSorcery.Net
             }
         }
 
+        /// <summary>
+        /// Delivers a payload that arrived for <paramref name="allocation"/> from <paramref name="from"/> to its client: dropped
+        /// without a permission for the sender's IP (RFC 5766 Section 8), as ChannelData when the sender is channel-bound, else
+        /// as a Data indication. Used for packets received on the relay socket and for internal delivery between allocations.
+        /// </summary>
+        private async Task DeliverFromPeerAsync(TurnAllocation allocation, IPEndPoint from, byte[] payload)
+        {
+            var senderKey = from.ToString();
+            if (!HasPermission(allocation, from.Address.ToString()))
+            {
+                logger.LogDebug("TURN relay dropped packet from {Sender}: no permission.", senderKey);
+                return;
+            }
+
+            if (allocation.ReverseChannelBindings.TryGetValue(senderKey, out var channelNum))
+            {
+                await SendToClientAsync(allocation, BuildChannelData(channelNum, payload)).ConfigureAwait(false);
+            }
+            else
+            {
+                var indication = new STUNMessage(STUNMessageTypesEnum.DataIndication);
+                indication.AddXORPeerAddressAttribute(from.Address, from.Port);
+                indication.Attributes.Add(new STUNAttribute(STUNAttributeTypesEnum.Data, payload));
+                await SendToClientAsync(allocation, indication.ToByteBuffer(null, false)).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// When <paramref name="destination"/> is one of this server's own relayed addresses (RelayAddress and the relay port of
+        /// a live allocation), hands <paramref name="data"/> straight to that allocation as if it had arrived on its relay socket
+        /// from the sender's relayed address, and returns true. Sending it would put it on the wire to RelayAddress, which behind
+        /// a NAT is the router's public IP: without UDP hairpinning it never comes back, so two clients relayed by the same
+        /// server (both behind symmetric NATs, or a relay-only policy) could not reach each other. Found live on the hub by Geordi.
+        /// </summary>
+        private bool TryRelayInternally(TurnAllocation sender, IPEndPoint destination, byte[] data)
+        {
+            if (!destination.Address.Equals(_relayAddress)) return false;
+            if (!_allocationsByRelayPort.TryGetValue(destination.Port, out var target)) return false;
+            if (target.Cts.IsCancellationRequested || !_allocations.TryGetValue(target.Id, out var live) || !ReferenceEquals(live, target))
+            {
+                // Remove only if it still maps to this stale allocation (net48 has no TryRemove(KeyValuePair)).
+                ((ICollection<KeyValuePair<int, TurnAllocation>>)_allocationsByRelayPort).Remove(new KeyValuePair<int, TurnAllocation>(destination.Port, target));
+                return false;
+            }
+            var from = new IPEndPoint(_relayAddress, sender.RelayEndPoint.Port);
+            _ = DeliverFromPeerAsync(target, from, data);
+            return true;
+        }
+
         private static async Task SendToClientAsync(TurnAllocation allocation, byte[] data)
         {
             try
             {
                 if (allocation.TcpStream != null)
                 {
-                    await allocation.TcpStream.WriteAsync(data, 0, data.Length).ConfigureAwait(false);
+                    var writeLock = _tcpWriteLocks.GetValue(allocation.TcpStream, _ => new SemaphoreSlim(1, 1));
+                    await writeLock.WaitAsync().ConfigureAwait(false);
+                    try { await allocation.TcpStream.WriteAsync(data, 0, data.Length).ConfigureAwait(false); }
+                    finally { writeLock.Release(); }
                 }
                 else if (allocation.UdpControlSocket != null && allocation.UdpClientEndPoint != null)
                 {

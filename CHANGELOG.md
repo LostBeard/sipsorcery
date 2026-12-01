@@ -6,6 +6,18 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
+## [10.0.17] - SpawnDev fork - 2026-12-01
+
+### Fixed
+- `TurnServer`: data between two allocations on the same server is delivered inside the server. A Send indication or ChannelData
+  addressed to `RelayAddress` and the relay port of a live allocation goes straight to that allocation, as if it had arrived on
+  its relay socket from the sender's relayed address. Permissions and channel bindings are honoured as before. Before, it was
+  sent to `RelayAddress`. Behind a NAT that is the router's public IP, and without UDP hairpinning it was lost, so two
+  relay-only peers on one server (both behind symmetric NATs, the case TURN exists for) never connected. Found live on the
+  SpawnDev hub by Geordi.
+- `TurnServer`: writes to a TCP control stream are serialized (responses and relayed data share it, and relayed data can now
+  come from another allocation's thread).
+
 ## [10.0.16] - SpawnDev fork - 2026-12-01
 
 ### Security
