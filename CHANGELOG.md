@@ -6,6 +6,17 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
+## [10.0.19] - SpawnDev fork - 2026-12-01
+
+### Added
+- `RtpIceChannel.GetDiagnostics()` adds counters that never reset (SpawnDev.Swarm PLAN item 2a):
+  - which side is controlling;
+  - how many times the connectivity-check timer fired and when it last did;
+  - per pair, the total checks sent (`ChecklistEntry.TotalChecksSent`; `ChecksSent` resets on success), when a success last
+    arrived (`LastSuccessAt`) and when this side last sent a nominating check (`NominationSentAt`).
+  The intermittent ICE failure captured twice on 2026-12-01 showed "sent 1" / "sent 0", which can mean "one check, then
+  silence" or "succeeded"; these tell them apart.
+
 ## [10.0.18] - SpawnDev fork - 2026-12-01
 
 ### Security / Fixed

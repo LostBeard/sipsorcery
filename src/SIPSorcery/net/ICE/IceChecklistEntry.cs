@@ -178,6 +178,18 @@ namespace SIPSorcery.Net
         public int ChecksSent;
 
         /// <summary>
+        /// SpawnDev diagnostics: every check this side sent on the pair, never reset (<see cref="ChecksSent"/> is reset when a check
+        /// succeeds, so it cannot tell "one check, then silence" from "succeeded"; SpawnDev.Swarm PLAN item 2a).
+        /// </summary>
+        public int TotalChecksSent;
+
+        /// <summary>SpawnDev diagnostics: when a binding success response for this pair last arrived (MinValue: never).</summary>
+        public DateTime LastSuccessAt = DateTime.MinValue;
+
+        /// <summary>SpawnDev diagnostics: when this side last sent a check nominating the pair (USE-CANDIDATE), or MinValue.</summary>
+        public DateTime NominationSentAt = DateTime.MinValue;
+
+        /// <summary>
         /// The transaction ID that was set in the last STUN request connectivity check.
         /// </summary>
         public string RequestTransactionID 
@@ -330,6 +342,7 @@ namespace SIPSorcery.Net
                 else
                 {
                     State = ChecklistEntryState.Succeeded;
+                    LastSuccessAt = DateTime.Now;
                     ChecksSent = 0;
                     //LastCheckSentAt = DateTime.MinValue;
                 }

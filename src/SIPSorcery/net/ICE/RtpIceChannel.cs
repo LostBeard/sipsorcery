@@ -476,11 +476,13 @@ namespace SIPSorcery.Net
         {
             static string C(RTCIceCandidate c) => c == null ? "?" : $"{c.type}/{c.protocol} {c.address}:{c.port}";
             var sb = new StringBuilder();
+            static string Ago(DateTime t) => t == DateTime.MinValue ? "never" : $"{(DateTime.Now - t).TotalSeconds:F1}s ago";
+            sb.Append($"{(IsController ? "controlling" : "controlled")}, timer ticks {Interlocked.Read(ref _connectivityTicks)} (last {Ago(_lastConnectivityTick)}), ");
             sb.Append($"ice {IceConnectionState}, checklist {_checklistState}, local [{string.Join(", ", _candidates.Select(C))}], remote [{string.Join(", ", _remoteCandidates.Select(C))}], pairs [");
             lock (_checklistLock)
             {
                 sb.Append(string.Join("; ", _checklist.Select(e =>
-                    $"{C(e.LocalCandidate)} -> {C(e.RemoteCandidate)} {e.State} sent {e.ChecksSent}" +
+                    $"{C(e.LocalCandidate)} -> {C(e.RemoteCandidate)} {e.State} sent {e.ChecksSent} (total {e.TotalChecksSent}, success {Ago(e.LastSuccessAt)}, nominated-by-us {Ago(e.NominationSentAt)})" +
                     (e.Nominated ? " nominated" : "") +
                     (e.LastBindingRequestReceivedAt > DateTime.MinValue ? $", remote checked it {(DateTime.Now - e.LastBindingRequestReceivedAt).TotalSeconds:F1}s ago" : ", no check from the remote yet") +
                     (e.FirstCheckSentAt > DateTime.MinValue ? $", first check {(DateTime.Now - e.FirstCheckSentAt).TotalSeconds:F1}s ago" : ""))));
@@ -1470,8 +1472,15 @@ namespace SIPSorcery.Net
         /// <summary>
         /// The periodic logic to run to establish or monitor an ICE connection.
         /// </summary>
+        // SpawnDev diagnostics (PLAN-Swarm 2a): how often the connectivity check timer fired, and when it last did. A checklist
+        // whose timer stalls shows a low count and an old last tick.
+        private long _connectivityTicks;
+        private DateTime _lastConnectivityTick = DateTime.MinValue;
+
         private void DoConnectivityCheck(Object stateInfo)
         {
+            Interlocked.Increment(ref _connectivityTicks);
+            _lastConnectivityTick = DateTime.Now;
             if (_closed)
             {
                 return;
@@ -1706,6 +1715,8 @@ namespace SIPSorcery.Net
 
             candidatePair.LastCheckSentAt = DateTime.Now;
             candidatePair.ChecksSent++;
+            candidatePair.TotalChecksSent++;
+            if (setUseCandidate) candidatePair.NominationSentAt = DateTime.Now;
             candidatePair.RequestTransactionID = Crypto.GetRandomString(STUNHeader.TRANSACTION_ID_LENGTH);
 
             bool isRelayCheck = candidatePair.LocalCandidate.type == RTCIceCandidateType.relay;
@@ -1844,6 +1855,7 @@ namespace SIPSorcery.Net
                     candidatePair.RequestTransactionID = candidatePair.RequestTransactionID ?? Crypto.GetRandomString(STUNHeader.TRANSACTION_ID_LENGTH);
                     candidatePair.LastCheckSentAt = DateTime.Now;
                     candidatePair.ChecksSent++;
+                    candidatePair.TotalChecksSent++;
 
                     SendSTUNBindingRequest(candidatePair, false);
                 }
