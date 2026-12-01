@@ -6,6 +6,22 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
+## [10.0.18] - SpawnDev fork - 2026-12-01
+
+### Security / Fixed
+- `TurnServer` stopped serving every client after ONE bad event on its UDP socket:
+  - **A malformed datagram:** no credentials needed. For example, an XOR-PEER-ADDRESS claiming IPv6 with no address bytes threw
+    while parsing. Each datagram was handled inside the receive loop's only `try`, so the exception ended the loop.
+  - **A client that went away (Windows):** the ICMP "port unreachable" for something sent to its closed port surfaces as
+    `ConnectionReset` on the shared socket's next receive, and the loop treated every `SocketException` as fatal.
+  - Seen in SpawnDev.Swarm's tracker-TURN tests: after Chrome closed its connections, no one could allocate.
+- Now each datagram is processed under its own catch (logged and dropped), and transient UDP errors (`ConnectionReset`,
+  `ConnectionRefused`, unreachable, message size) are skipped on the server socket and the relay sockets. On Windows the
+  sockets are created with `SIO_UDP_CONNRESET` off.
+- Tests in SpawnDev.RTC: `TurnServer_KeepsServing_AfterAMalformedDatagram` (red with the catch rethrowing) and
+  `TurnServer_KeepsServing_AfterAClientGoesAway` (red on 10.0.17). The skip and the socket option each fix the second case
+  alone, so they are not red-checked separately.
+
 ## [10.0.17] - SpawnDev fork - 2026-12-01
 
 ### Fixed

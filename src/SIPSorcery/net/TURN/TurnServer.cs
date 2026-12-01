@@ -326,7 +326,7 @@ namespace SIPSorcery.Net
 
             if (_config.EnableUdp)
             {
-                _udpSocket = new UdpClient(new IPEndPoint(_config.ListenAddress, _config.Port));
+                _udpSocket = WithoutConnReset(new UdpClient(new IPEndPoint(_config.ListenAddress, _config.Port)));
                 _ = ReceiveUdpAsync();
                 logger.LogDebug("TURN server UDP listener started on {Address}:{Port}.",
                     _config.ListenAddress, _config.Port);
@@ -517,9 +517,18 @@ namespace SIPSorcery.Net
                         result = await _udpSocket.ReceiveAsync().ConfigureAwait(false);
                     }
                     catch (ObjectDisposedException) { break; }
+                    catch (SocketException ex) when (_running && IsTransientUdpError(ex))
+                    {
+                        // A client went away: the ICMP "port unreachable" for something we sent it comes back as an error on this
+                        // shared socket (Windows). It concerns that one client; the server keeps serving everyone else.
+                        logger.LogDebug("TURN UDP receive: transient {Error}, continuing.", ex.SocketErrorCode);
+                        continue;
+                    }
                     catch (SocketException) { break; }
 
-                    HandleUdpDatagram(result.Buffer, result.RemoteEndPoint);
+                    // One bad datagram must never end the loop: that would stop the server for every client.
+                    try { HandleUdpDatagram(result.Buffer, result.RemoteEndPoint); }
+                    catch (Exception ex) { logger.LogWarning(ex, "TURN: dropped a datagram from {Remote} that failed to process. {ErrorMessage}", result.RemoteEndPoint, ex.Message); }
                 }
             }
             catch (ObjectDisposedException) { }
@@ -715,6 +724,29 @@ namespace SIPSorcery.Net
         /// offset and binds on the first free port; if all are in use, falls
         /// back to OS ephemeral rather than fail the Allocate.
         /// </summary>
+        /// <summary>
+        /// Errors a UDP receive reports about ONE remote that went away (an ICMP "port unreachable" for something sent to it, which
+        /// Windows surfaces on the shared socket as ConnectionReset), as opposed to the socket itself failing.
+        /// </summary>
+        private static bool IsTransientUdpError(SocketException ex) =>
+            ex.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionRefused or SocketError.HostUnreachable
+                or SocketError.NetworkUnreachable or SocketError.MessageSize;
+
+        /// <summary>
+        /// Stops Windows from reporting an ICMP "port unreachable" as ConnectionReset on a UDP socket's next receive (SIO_UDP_CONNRESET),
+        /// so a client that went away cannot disturb the socket shared with everyone. Harmless elsewhere (Linux does not report them
+        /// on unconnected sockets). The receive loops also treat these errors as transient.
+        /// </summary>
+        private static UdpClient WithoutConnReset(UdpClient udp)
+        {
+            if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
+            {
+                const int SIO_UDP_CONNRESET = -1744830452;
+                try { udp.Client.IOControl(SIO_UDP_CONNRESET, new byte[] { 0, 0, 0, 0 }, null); } catch { }
+            }
+            return udp;
+        }
+
         private UdpClient CreateRelaySocket()
         {
             var start = _config.RelayPortRangeStart;
@@ -723,7 +755,7 @@ namespace SIPSorcery.Net
             if (start <= 0 || end <= 0 || end < start)
             {
                 // No range configured or invalid range - fall back to OS ephemeral.
-                return new UdpClient(new IPEndPoint(IPAddress.Any, 0));
+                return WithoutConnReset(new UdpClient(new IPEndPoint(IPAddress.Any, 0)));
             }
 
             // Walk the range from a random offset so concurrent allocations don't
@@ -735,7 +767,7 @@ namespace SIPSorcery.Net
                 var port = start + ((startOffset + i) % rangeSize);
                 try
                 {
-                    return new UdpClient(new IPEndPoint(IPAddress.Any, port));
+                    return WithoutConnReset(new UdpClient(new IPEndPoint(IPAddress.Any, port)));
                 }
                 catch (SocketException)
                 {
@@ -746,7 +778,7 @@ namespace SIPSorcery.Net
             logger.LogWarning(
                 "TURN: relay port range {Start}-{End} exhausted; falling back to OS ephemeral.",
                 start, end);
-            return new UdpClient(new IPEndPoint(IPAddress.Any, 0));
+            return WithoutConnReset(new UdpClient(new IPEndPoint(IPAddress.Any, 0)));
         }
 
         private readonly Random _rng = new Random();
@@ -1113,6 +1145,7 @@ namespace SIPSorcery.Net
                         result = await allocation.RelaySocket.ReceiveAsync().ConfigureAwait(false);
                     }
                     catch (ObjectDisposedException) { break; }
+                    catch (SocketException ex) when (!allocation.Cts.IsCancellationRequested && IsTransientUdpError(ex)) { continue; } // a peer went away
                     catch (SocketException) { break; }
 
                     await DeliverFromPeerAsync(allocation, result.RemoteEndPoint, result.Buffer).ConfigureAwait(false);
