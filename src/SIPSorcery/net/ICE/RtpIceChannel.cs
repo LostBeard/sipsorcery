@@ -468,6 +468,28 @@ namespace SIPSorcery.Net
         internal ConcurrentBag<RTCIceCandidate> _remoteCandidates = new ConcurrentBag<RTCIceCandidate>();
 
         /// <summary>
+        /// SpawnDev diagnostics: this channel's ICE state, its local and remote candidates, and every candidate pair on the checklist
+        /// with its state, the checks this side sent, and whether the remote side has sent a check on it. For explaining a connection whose ICE
+        /// failed (SpawnDev.Swarm PLAN item 2a: two in-process connections whose ICE failed on both sides, only under load).
+        /// </summary>
+        public string GetDiagnostics()
+        {
+            static string C(RTCIceCandidate c) => c == null ? "?" : $"{c.type}/{c.protocol} {c.address}:{c.port}";
+            var sb = new StringBuilder();
+            sb.Append($"ice {IceConnectionState}, checklist {_checklistState}, local [{string.Join(", ", _candidates.Select(C))}], remote [{string.Join(", ", _remoteCandidates.Select(C))}], pairs [");
+            lock (_checklistLock)
+            {
+                sb.Append(string.Join("; ", _checklist.Select(e =>
+                    $"{C(e.LocalCandidate)} -> {C(e.RemoteCandidate)} {e.State} sent {e.ChecksSent}" +
+                    (e.Nominated ? " nominated" : "") +
+                    (e.LastBindingRequestReceivedAt > DateTime.MinValue ? $", remote checked it {(DateTime.Now - e.LastBindingRequestReceivedAt).TotalSeconds:F1}s ago" : ", no check from the remote yet") +
+                    (e.FirstCheckSentAt > DateTime.MinValue ? $", first check {(DateTime.Now - e.FirstCheckSentAt).TotalSeconds:F1}s ago" : ""))));
+            }
+            sb.Append(']');
+            return sb.ToString();
+        }
+
+        /// <summary>
         /// A queue of remote ICE candidates that have been added to the session and that
         /// are waiting to be processed to determine if they will create a new checklist entry.
         /// </summary>
