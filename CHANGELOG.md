@@ -6,6 +6,13 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
+## [Unreleased] - SpawnDev fork
+
+### Fixed
+- Package metadata: `RepositoryUrl` is the fork's repository (`LostBeard/sipsorcery`). Until 10.0.20 the nuspec paired
+  `SpawnDev.RTC.git` with the FORK's commit (SourceLink), so repository@commit on nuget.org pointed at a commit that repo
+  does not have. `PackageProjectUrl` still points at SpawnDev.RTC, the project home.
+
 ## [10.0.20] - SpawnDev fork - 2026-12-01
 
 ### Fixed
