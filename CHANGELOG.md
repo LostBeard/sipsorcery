@@ -6,7 +6,16 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
-## [Unreleased] - SpawnDev fork
+## [10.0.21] - SpawnDev fork (2026-12-14)
+
+### Added
+- `RTCDataChannel.onbufferedamountlow`, raised when `bufferedAmount` falls from above `bufferedAmountLowThreshold` to at or below
+  it (the W3C event), from the SCTP send loop the moment queued data leaves for the wire (`SctpAssociation.OnSendBufferedAmountDecreased`).
+  SpawnDev.RTC used to emulate it by polling every 20 ms; a sender backpressured at 64 KB waited up to a poll with an empty queue,
+  which held SpawnDev.WebTorrent's desktop seeder at 1.4-2.8 MB/s to Chrome on one machine. Natively: 17.5-23.1 MB/s.
+
+### Changed
+- `SctpDataSender.BufferedAmount` is a running byte count instead of a LINQ sum over the send queue on every read.
 
 ### Fixed
 - Package metadata: `RepositoryUrl` is the fork's repository (`LostBeard/sipsorcery`). Until 10.0.20 the nuspec paired

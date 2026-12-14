@@ -204,6 +204,11 @@ namespace SIPSorcery.Net
         public event Action<SctpAssociationState> OnAssociationStateChanged;
 
         /// <summary>
+        /// Raised on the send thread whenever <see cref="SendBufferedAmount"/> has gone down (queued data went out on the wire).
+        /// </summary>
+        public event Action OnSendBufferedAmountDecreased;
+
+        /// <summary>
         /// Event to notify application that user data is available.
         /// </summary>
         public event Action<SctpDataFrame> OnData;
@@ -260,6 +265,7 @@ namespace SIPSorcery.Net
 
             _dataReceiver = new SctpDataReceiver(ARwnd, _defaultMTU, 0);
             _dataSender = new SctpDataSender(ID, this.SendChunk, defaultMTU, Crypto.GetRandomUInt(true), DEFAULT_ADVERTISED_RECEIVE_WINDOW);
+            _dataSender.OnBufferedAmountDecreased = () => OnSendBufferedAmountDecreased?.Invoke();
 
             State = SctpAssociationState.Closed;
         }
@@ -368,6 +374,7 @@ namespace SIPSorcery.Net
                 if (_dataSender == null)
                 {
                     _dataSender = new SctpDataSender(ID, this.SendChunk, _defaultMTU, cookie.TSN, cookie.RemoteARwnd);
+                    _dataSender.OnBufferedAmountDecreased = () => OnSendBufferedAmountDecreased?.Invoke();
                     ApplyBurstSettings();
                 }
 

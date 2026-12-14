@@ -176,7 +176,21 @@ namespace SIPSorcery.Net
         /// <summary>
         /// The total size (in bytes) of queued user data that will be sent to the peer.
         /// </summary>
-        public ulong BufferedAmount => (ulong)_sendQueue.Sum(x => x.UserData?.Length ?? 0);
+        public ulong BufferedAmount => (ulong)Math.Max(0, Interlocked.Read(ref _bufferedBytes));
+
+        /// <summary>
+        /// Running total of the user data in <see cref="_sendQueue"/>. <see cref="BufferedAmount"/> used to SUM the queue on every
+        /// read (LINQ over every chunk), and it is read on every send by anything applying backpressure: at a few MB buffered that
+        /// is thousands of chunks per read (SpawnDev, 2026-12-14).
+        /// </summary>
+        private long _bufferedBytes;
+
+        /// <summary>
+        /// Raised on the send thread after a burst has taken queued chunks off <see cref="_sendQueue"/>, i.e. whenever
+        /// <see cref="BufferedAmount"/> has gone down. <see cref="RTCDataChannel.onbufferedamountlow"/> is built on it. Keep handlers
+        /// short: they run on the send loop.
+        /// </summary>
+        internal Action OnBufferedAmountDecreased;
 
         /// <summary>
         /// The Transaction Sequence Number (TSN) that will be used in the next DATA chunk sent.
@@ -364,6 +378,7 @@ namespace SIPSorcery.Net
                         payload);
 
                     _sendQueue.Enqueue(dataChunk);
+                    Interlocked.Add(ref _bufferedBytes, payloadLength);
 
                     TSN = (TSN == UInt32.MaxValue) ? 0 : TSN + 1;
                 }
@@ -562,6 +577,7 @@ namespace SIPSorcery.Net
                 // calling once per loop.
                 DateTime now = DateTime.Now;
 
+                bool dequeued = false;
                 int burstSize = (_inRetransmitMode || _inFastRecoveryMode || _congestionWindow < outstandingBytes || _receiverWindow == 0) ? 1 : _maxBurst;
                 int chunksSent = 0;
 
@@ -635,6 +651,8 @@ namespace SIPSorcery.Net
                 {
                     while (chunksSent < burstSize && _sendQueue.TryDequeue(out var dataChunk))
                     {
+                        Interlocked.Add(ref _bufferedBytes, -(dataChunk.UserData?.Length ?? 0));
+                        dequeued = true;
                         dataChunk.LastSentAt = DateTime.Now;
                         dataChunk.SendCount = 1;
 
@@ -644,6 +662,13 @@ namespace SIPSorcery.Net
                         _sendDataChunk(dataChunk);
                         chunksSent++;
                     }
+                }
+
+                if (dequeued)
+                {
+                    dequeued = false;
+                    try { OnBufferedAmountDecreased?.Invoke(); }
+                    catch (Exception ex) { logger.LogWarning(ex, "SCTP buffered amount handler threw."); }
                 }
 
                 int wait = GetSendWaitMilliseconds();

@@ -78,7 +78,42 @@ namespace SIPSorcery.Net
         private RTCSctpTransport _transport;
 
         public event Action onopen;
-        //public event Action onbufferedamountlow;
+        /// <summary>
+        /// Raised when <see cref="bufferedAmount"/> falls from above <see cref="bufferedAmountLowThreshold"/> to at or below it, as
+        /// the W3C event does. Raised on the SCTP send thread, from the moment the data leaves the queue: no polling.
+        /// </summary>
+        public event Action onbufferedamountlow;
+
+        private readonly object _bufferLock = new object();
+        private bool _bufferAbove;
+        private SctpAssociation _bufferAssociation;
+
+        /// <summary>After a send: note that the buffer is above the threshold, and listen for it draining.</summary>
+        private void TrackBufferedAmount()
+        {
+            var association = _transport?.RTCSctpAssociation;
+            if (association == null) return;
+            lock (_bufferLock)
+            {
+                if (!ReferenceEquals(_bufferAssociation, association))
+                {
+                    if (_bufferAssociation != null) _bufferAssociation.OnSendBufferedAmountDecreased -= OnSendBufferedAmountDecreased;
+                    _bufferAssociation = association;
+                    association.OnSendBufferedAmountDecreased += OnSendBufferedAmountDecreased;
+                }
+                if (association.SendBufferedAmount > bufferedAmountLowThreshold) _bufferAbove = true;
+            }
+        }
+
+        private void OnSendBufferedAmountDecreased()
+        {
+            bool fire = false;
+            lock (_bufferLock)
+            {
+                if (_bufferAbove && bufferedAmount <= bufferedAmountLowThreshold) { _bufferAbove = false; fire = true; }
+            }
+            if (fire) onbufferedamountlow?.Invoke();
+        }
         public event Action<string> onerror;
         //public event Action onclosing;
         public event Action onclose;
@@ -120,6 +155,11 @@ namespace SIPSorcery.Net
 
         public void close()
         {
+            lock (_bufferLock)
+            {
+                if (_bufferAssociation != null) _bufferAssociation.OnSendBufferedAmountDecreased -= OnSendBufferedAmountDecreased;
+                _bufferAssociation = null;
+            }
             IsOpened = false;
             readyState = RTCDataChannelState.closed;
             logger.LogDebug("Data channel with id {id} has been closed", id);
@@ -158,6 +198,7 @@ namespace SIPSorcery.Net
                             Encoding.UTF8.GetBytes(message));
                     }
                 }
+                TrackBufferedAmount();
             }
         }
 
@@ -193,6 +234,7 @@ namespace SIPSorcery.Net
                            data);
                     }
                 }
+                TrackBufferedAmount();
             }
         }
 
