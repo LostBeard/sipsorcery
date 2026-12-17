@@ -63,15 +63,15 @@ namespace SIPSorcery.Net.UnitTests
             // TSN 1 lost.
             for (uint tsn = 2; tsn <= 50; tsn++) receiver.OnDataChunk(Single(tsn, (byte)tsn));
             Assert.Equal(0U, receiver.CumulativeAckTSN);
-            Assert.Empty(receiver.OnDataChunk(Single(500, 0xFF))); // outside the window measured from the hole: ignored
+            Assert.Empty(receiver.OnDataChunk(Single(20000, 0xFF))); // outside the window measured from the hole: ignored
 
             receiver.OnForwardTsn(new SctpForwardTsnChunk(1));
             Assert.Equal(50U, receiver.CumulativeAckTSN);
-            for (uint tsn = 51; tsn <= 500; tsn++)
+            for (uint tsn = 51; tsn <= 20000; tsn++)
             {
                 Assert.Single(receiver.OnDataChunk(Single(tsn, (byte)tsn)));
             }
-            Assert.Equal(500U, receiver.CumulativeAckTSN);
+            Assert.Equal(20000U, receiver.CumulativeAckTSN);
         }
 
         [Fact]

@@ -383,6 +383,87 @@ namespace SIPSorcery.Net.UnitTests
             Assert.Equal(0, receiver.ForwardTSNCount);
         }
 
+        private static SctpDataChunk Message(uint tsn, int size) =>
+            new SctpDataChunk(false, true, true, tsn, 0, (ushort)tsn, 0, new byte[size]);
+
+        /// <summary>
+        /// One lost packet while thousands of small messages are in flight (a WebTorrent downloader's 17 byte block requests): everything
+        /// after it must be kept and acknowledged, so that only the lost chunk is sent again.
+        /// </summary>
+        [Fact]
+        public void OneLostChunk_KeepsEverySmallMessageAfterIt()
+        {
+            SctpDataReceiver receiver = new SctpDataReceiver(0, 0, 0);
+            receiver.OnDataChunk(Message(0, 17));
+            for (uint tsn = 2; tsn <= 3000; tsn++)
+            {
+                Assert.Empty(receiver.OnDataChunk(Message(tsn, 17)));
+            }
+
+            var sack = receiver.GetSackChunk();
+            Assert.Equal(0U, sack.CumulativeTsnAck);
+            var gap = Assert.Single(sack.GapAckBlocks);
+            Assert.Equal(2, gap.Start);
+            Assert.Equal(3000, gap.End);
+
+            var frames = receiver.OnDataChunk(Message(1, 17));
+            Assert.Equal(3000, frames.Count);
+            Assert.Equal(Enumerable.Range(1, 3000), frames.Select(f => (int)f.StreamSeqNum));
+            Assert.Equal(3000U, receiver.CumulativeAckTSN);
+            Assert.Equal(0, receiver.ForwardTSNCount);
+        }
+
+        /// <summary>
+        /// The limit on held data is the advertised window. Beyond it only the missing chunk is accepted, and that releases it all.
+        /// </summary>
+        [Fact]
+        public void HeldDataIsLimitedToTheAdvertisedWindow()
+        {
+            const int size = 1000;
+            int fits = (int)(SctpAssociation.DEFAULT_ADVERTISED_RECEIVE_WINDOW / size);
+            SctpDataReceiver receiver = new SctpDataReceiver(0, 0, 0);
+            receiver.OnDataChunk(Message(0, size));
+            for (int round = 0; round < 3; round++)
+            {
+                uint missing = receiver.CumulativeAckTSN.Value + 1;
+                for (uint i = 1; i <= fits + 50; i++)
+                {
+                    receiver.OnDataChunk(Message(missing + i, size));
+                }
+                Assert.Equal(fits, receiver.ForwardTSNCount);
+                Assert.Equal(fits + 1, receiver.OnDataChunk(Message(missing, size)).Count);
+                Assert.Equal(0, receiver.ForwardTSNCount);
+            }
+        }
+
+        /// <summary>A duplicate is reported in the next SACK only.</summary>
+        [Fact]
+        public void DuplicatesAreReportedOnce()
+        {
+            SctpDataReceiver receiver = new SctpDataReceiver(0, 0, 0);
+            receiver.OnDataChunk(Message(0, 17));
+            receiver.OnDataChunk(Message(2, 17));
+            receiver.OnDataChunk(Message(2, 17));
+            Assert.Equal(new uint[] { 2 }, receiver.GetSackChunk().DuplicateTSN);
+            Assert.Empty(receiver.GetSackChunk().DuplicateTSN);
+        }
+
+        /// <summary>A SACK stays within one packet however many separate chunks are missing.</summary>
+        [Fact]
+        public void SackWithManyGapsFitsOnePacket()
+        {
+            SctpDataReceiver receiver = new SctpDataReceiver(0, 0, 0);
+            receiver.OnDataChunk(Message(0, 17));
+            for (uint tsn = 2; tsn <= 2000; tsn += 2)
+            {
+                receiver.OnDataChunk(Message(tsn, 17));
+            }
+            var sack = receiver.GetSackChunk();
+            Assert.True(sack.GetChunkLength(true) < SctpUdpTransport.DEFAULT_UDP_MTU, $"SACK is {sack.GetChunkLength(true)} bytes");
+            Assert.Equal(2, sack.GapAckBlocks[0].Start);
+            Assert.Equal(4, sack.GapAckBlocks[1].Start);
+        }
+
         /// <summary>
         /// Tests that a forward TSN list with only single entry generates the correct gap report.
         /// </summary>

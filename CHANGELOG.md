@@ -6,6 +6,18 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
+## [10.0.22] - SpawnDev fork (2026-12-16)
+
+### Fixed
+- **One lost packet made the SCTP receiver throw away almost everything sent after it.** While a chunk was missing, `SctpDataReceiver`
+  kept at most 25 later messages per stream and nothing more than about 200 chunks ahead. The advertised window is 256 KB, which is
+  thousands of small messages: a browser downloading a torrent from a desktop peer has that many 17 byte requests in flight. All
+  were discarded, sent again and discarded again, with Chrome's retransmission timer backing off to seconds. 128 MB from a desktop
+  to Chrome on one PC: 3 s in some runs, 27 s, 49 s or more than 55 s in others; now 3 to 4 s every time. The limit is now the advertised
+  window in bytes (`_forwardBytes`), and 16384 chunks.
+- Duplicate TSNs were repeated in every later SACK for the life of the association; each is now reported once (RFC 9260 3.3.4).
+- A SACK carries at most 250 gap blocks, so it fits one packet.
+
 ## [10.0.21] - SpawnDev fork (2026-12-14)
 
 ### Added

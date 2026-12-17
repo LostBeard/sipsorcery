@@ -83,12 +83,18 @@ namespace SIPSorcery.Net
         /// The window size is the maximum number of entries that can be recorded in the 
         /// receive dictionary.
         /// </summary>
-        private const ushort WINDOW_SIZE_MINIMUM = 100;
+        /// <remarks>
+        /// The advertised receive window is in bytes, so a sender of small messages may have thousands of chunks in flight (a WebTorrent
+        /// block request is 17 bytes: 15,000 of them fit in 256 KB). Gap reports are 16 bit offsets and stream sequence numbers wrap at
+        /// 65536, which is the hard limit; this stays well inside both.
+        /// </remarks>
+        private const ushort MAXIMUM_WINDOW_CHUNKS = 16384;
 
         /// <summary>
-        /// The maximum number of out of order frames that will be queued per stream ID.
+        /// The most gap blocks put in one SACK, so that it stays within one packet (4 bytes each). Later gaps are reported once the
+        /// earlier ones are filled.
         /// </summary>
-        private const int MAXIMUM_OUTOFORDER_FRAMES = 25;
+        private const int MAXIMUM_GAP_BLOCKS = 250;
 
         /// <summary>
         /// The maximum size of an SCTP fragmented message.
@@ -99,9 +105,12 @@ namespace SIPSorcery.Net
 
         /// <summary>
         /// This dictionary holds data chunk Transaction Sequence Numbers (TSN) that have
-        /// been received out of order and are in advance of the expected TSN.
+        /// been received out of order and are in advance of the expected TSN. The value is the size of the chunk's data.
         /// </summary>
         private SortedDictionary<uint, int> _forwardTSN = new SortedDictionary<uint, int>();
+
+        /// <summary>Data bytes of the chunks in <see cref="_forwardTSN"/>: what is held back by a missing chunk.</summary>
+        private long _forwardBytes;
 
         /// <summary>
         /// Storage for fragmented chunks.
@@ -178,9 +187,7 @@ namespace SIPSorcery.Net
             _receiveWindow = receiveWindow != 0 ? receiveWindow : SctpAssociation.DEFAULT_ADVERTISED_RECEIVE_WINDOW;
             _initialTSN = initialTSN;
 
-            mtu = mtu != 0 ? mtu : SctpUdpTransport.DEFAULT_UDP_MTU;
-            _windowSize = (ushort)(_receiveWindow / mtu);
-            _windowSize = (_windowSize < WINDOW_SIZE_MINIMUM) ? WINDOW_SIZE_MINIMUM : _windowSize;
+            _windowSize = MAXIMUM_WINDOW_CHUNKS;
 
             logger.LogDebug("SCTP windows size for data receiver set at {WindowSize}.", _windowSize);
         }
@@ -246,23 +253,26 @@ namespace SIPSorcery.Net
                             {
                                 _lastInOrderTSN++;
                                 _inOrderReceiveCount++;
-                                _forwardTSN.Remove(_lastInOrderTSN);
+                                RemoveForwardTSN(_lastInOrderTSN);
                             }
                         }
                     }
                     else
                     {
-                        if (!dataChunk.Unordered &&
-                            _streamOutOfOrderFrames.TryGetValue(dataChunk.StreamID, out var outOfOrder) &&
-                            outOfOrder.Count >= MAXIMUM_OUTOFORDER_FRAMES)
+                        // The limit is the window we advertise, in bytes. It used to be 25 messages per stream (and 201 chunks past the
+                        // missing one): after ONE lost packet everything a sender of small messages had in flight was thrown away, sent
+                        // again and thrown away again, and the sender's retransmission timer backed off to seconds.
+                        int length = dataChunk.UserData?.Length ?? 0;
+                        if (_forwardBytes + length > _receiveWindow)
                         {
-                            // Stream is nearing capacity, only chunks that advance _lastInOrderTSN can be accepted. 
-                            logger.LogWarning("Stream {StreamID} is at buffer capacity. Rejected out-of-order data chunk TSN {TSN}.", dataChunk.StreamID, dataChunk.TSN);
+                            // Only chunks that advance _lastInOrderTSN can be accepted.
+                            logger.LogWarning("SCTP receive window is full. Rejected out-of-order data chunk TSN {TSN} on stream {StreamID}.", dataChunk.TSN, dataChunk.StreamID);
                             processFrame = false;
                         }
                         else
                         {
-                            _forwardTSN.Add(dataChunk.TSN, 1);
+                            _forwardTSN.Add(dataChunk.TSN, length);
+                            _forwardBytes += length;
                         }
                     }
                 }
@@ -364,7 +374,7 @@ namespace SIPSorcery.Net
                 // the chunks they were waiting for (it abandons whole messages, so later fragments belong to later ones).
                 foreach (var tsn in _forwardTSN.Keys.Where(t => !IsNewer(newCum, t)).ToList())
                 {
-                    _forwardTSN.Remove(tsn);
+                    RemoveForwardTSN(tsn);
                 }
                 foreach (var tsn in _fragmentedChunks.Keys.Where(t => !IsNewer(newCum, t)).ToList())
                 {
@@ -376,7 +386,7 @@ namespace SIPSorcery.Net
                 {
                     _lastInOrderTSN++;
                     _inOrderReceiveCount++;
-                    _forwardTSN.Remove(_lastInOrderTSN);
+                    RemoveForwardTSN(_lastInOrderTSN);
                 }
 
                 // Ordered streams: the skipped sequence number counts as delivered; queued frames after it can go.
@@ -412,6 +422,15 @@ namespace SIPSorcery.Net
             return frames;
         }
 
+        private void RemoveForwardTSN(uint tsn)
+        {
+            if (_forwardTSN.TryGetValue(tsn, out int length))
+            {
+                _forwardTSN.Remove(tsn);
+                _forwardBytes -= length;
+            }
+        }
+
         /// <summary>
         /// Gets a SACK chunk that represents the current state of the receiver.
         /// </summary>
@@ -424,7 +443,9 @@ namespace SIPSorcery.Net
             {
                 SctpSackChunk sack = new SctpSackChunk(_lastInOrderTSN, _receiveWindow);
                 sack.GapAckBlocks = GetForwardTSNGaps();
-                sack.DuplicateTSN = _duplicateTSN.Keys.ToList();
+                // Each duplicate is reported once (RFC 9260 3.3.4). Never cleared, the list made every later SACK longer.
+                sack.DuplicateTSN = _duplicateTSN.Keys.Take(MAXIMUM_GAP_BLOCKS - sack.GapAckBlocks.Count).ToList();
+                _duplicateTSN.Clear();
                 return sack;
             }
             else
@@ -455,6 +476,11 @@ namespace SIPSorcery.Net
 
                     foreach (var tsn in _forwardTSN.Keys)
                     {
+                        if (gaps.Count == MAXIMUM_GAP_BLOCKS - 1 && tsn != prev + 1)
+                        {
+                            break;
+                        }
+
                         if (start == null)
                         {
                             start = (ushort)(tsn - tsnAck);
