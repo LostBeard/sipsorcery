@@ -18,8 +18,7 @@
     <Summary>SpawnDev's fork of SIPSorceryMedia.Abstractions. Carries upstream code additions (including VideoCodecsEnum.AV1) that post-date the public 8.0.12 release. Paired with SpawnDev.SIPSorcery.</Summary>
     <Description>SpawnDev's fork of SIPSorceryMedia.Abstractions. Namespace (SIPSorceryMedia.*) and AssemblyName (SIPSorceryMedia.Abstractions) unchanged from upstream - drop-in compatible. Tracks upstream main branch code ahead of the 8.0.12 public nuget.org release (needed because SpawnDev.SIPSorcery uses codecs like AV1 that are only in post-8.0.12 upstream commits).</Description>
     <Product>SpawnDev.SIPSorceryMedia.Abstractions</Product>
-    <PackageIconUrl>http://www.sipsorcery.com/mainsite/favicon.ico</PackageIconUrl>
-    <PackageIcon>icon.png</PackageIcon>
+    <PackageIcon>icon-128.png</PackageIcon>
     <PackageProjectUrl>https://github.com/LostBeard/SpawnDev.RTC</PackageProjectUrl>
     <RepositoryUrl>https://github.com/LostBeard/SpawnDev.RTC.git</RepositoryUrl>
 	<PackageReadmeFile>README.md</PackageReadmeFile>
@@ -42,7 +41,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <None Include="icon.png" Pack="true" PackagePath="" />
+    <None Include="icon-128.png" Pack="true" PackagePath="" />
 	<None Include="README.md" Pack="true" PackagePath="" />
   </ItemGroup>
 
