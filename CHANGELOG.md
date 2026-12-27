@@ -6,6 +6,18 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
+## [10.0.23] - SpawnDev fork (unreleased)
+
+### Fixed
+- **Several lost packets stopped an SCTP sender for many seconds.** Every lost chunk waited for a timeout of its own, and each one doubled the
+  timeout for the next, because any SACK ended the mode that was meant to double it once. Four lost chunks went out again after 1, 3, 7 and
+  15 s, with nothing new in between; now all after 1 s. When the timer expires it backs off once, and everything outstanding is sent again,
+  lowest TSN first, as the congestion window allows (RFC 4960 6.3.3). Chunks marked for resending no longer count as in flight.
+  Seen as SpawnDev.Swarm sessions that ended with `PeerUnresponsive` on a busy PC (found by Data with a full transport log).
+- **The first message of an ordered stream was never delivered when a later one arrived before it.** The later one was taken as the start of
+  the stream. Streams start at sequence number 0 (RFC 4960 6.5), so it now waits.
+- Tests: the TURN tests send a username and realm, which the server has required since 10.0.16, and fail after 3 s instead of hanging.
+
 ## [10.0.22] - SpawnDev fork (2026-12-16)
 
 ### Fixed

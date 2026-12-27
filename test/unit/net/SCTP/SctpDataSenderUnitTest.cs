@@ -253,5 +253,66 @@ namespace SIPSorcery.Net.UnitTests
 
             Assert.Equal(SctpDataSender.CONGESTION_WINDOW_FACTOR + mtu, sender._congestionWindow);
         }
+
+        /// <summary>
+        /// A whole flight is lost once and everything sent again arrives. RFC 4960 6.3.3: the retransmission timer doubles once
+        /// when it expires, and all outstanding chunks go out again as the congestion window allows. The sender left retransmit
+        /// mode at every SACK and doubled the timer again for the next lost chunk, so they went out after about 1, 2, 4 and 8
+        /// seconds, and with the window at one MTU nothing new was sent meanwhile.
+        /// </summary>
+        [Fact]
+        public async Task LostFlight_BacksOffOnce_NotOncePerChunk()
+        {
+            uint arwnd = SctpAssociation.DEFAULT_ADVERTISED_RECEIVE_WINDOW;
+            ushort mtu = 1400;
+            const uint warmUp = 8, lost = 4;
+
+            SctpDataReceiver receiver = new SctpDataReceiver(arwnd, mtu, 0);
+            SctpDataSender sender = new SctpDataSender("lost-flight", null, mtu, 0, arwnd);
+            var sw = new Stopwatch();
+            var resent = new ConcurrentQueue<string>();
+            int dropped = 0;
+
+            sender._sendDataChunk = (chunk) =>
+            {
+                if (chunk.TSN >= warmUp && chunk.SendCount == 1)
+                {
+                    Interlocked.Increment(ref dropped);
+                    return;
+                }
+                if (chunk.SendCount > 1)
+                {
+                    resent.Enqueue($"{chunk.TSN} at {sw.ElapsedMilliseconds} ms");
+                }
+                receiver.OnDataChunk(chunk);
+                sender.GotSack(receiver.GetSackChunk());
+            };
+            sender.StartSending();
+
+            // Gives the sender its round trip time, so that the timer stands at its minimum of one second.
+            for (uint i = 0; i < warmUp; i++)
+            {
+                sender.SendData(0, 0, new byte[mtu]);
+            }
+            Assert.True(SpinWait.SpinUntil(() => receiver.CumulativeAckTSN == warmUp - 1, 5000), "the warm-up was not acknowledged");
+
+            sw.Start();
+            for (uint i = 0; i < lost; i++)
+            {
+                sender.SendData(0, 0, new byte[mtu]);
+            }
+            while (receiver.CumulativeAckTSN != warmUp + lost - 1 && sw.ElapsedMilliseconds < 20000)
+            {
+                await Task.Delay(10);
+            }
+            sw.Stop();
+            sender.Close();
+
+            string said = $"{sw.ElapsedMilliseconds} ms, dropped {dropped}, sent again: {string.Join(", ", resent)}";
+            logger.LogDebug("{Said}", said);
+            Assert.Equal((int)lost, dropped);
+            Assert.True(receiver.CumulativeAckTSN == warmUp + lost - 1, $"never recovered: {said}");
+            Assert.True(sw.ElapsedMilliseconds < 3000, $"one timer expiry should recover the flight: {said}");
+        }
     }
 }

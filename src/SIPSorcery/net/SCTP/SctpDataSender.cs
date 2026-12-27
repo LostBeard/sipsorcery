@@ -146,6 +146,16 @@ namespace SIPSorcery.Net
         internal uint _outstandingBytes =>
             (uint)(_unconfirmedChunks.Sum(x => x.Value.UserData.Length));
 
+        /// <summary>The miss count at which a chunk is due to be sent again (RFC 4960 7.2.4, the third miss indication).</summary>
+        private const int RETRANSMIT_MISS_COUNT = 3;
+
+        /// <summary>
+        /// The bytes that count against the congestion window: <see cref="_outstandingBytes"/> without the chunks marked for
+        /// retransmission. Those are taken as lost, so they are no longer on their way (RFC 4960 6.3.3 and 7.2.4).
+        /// </summary>
+        private uint GetBytesInFlight() =>
+            (uint)(_unconfirmedChunks.Sum(x => _missingChunks.TryGetValue(x.Key, out int misses) && misses >= RETRANSMIT_MISS_COUNT ? 0 : x.Value.UserData.Length));
+
         /// <summary>
         /// The TSN that the remote peer has acknowledged.
         /// </summary>
@@ -572,36 +582,57 @@ namespace SIPSorcery.Net
                 // Wait() returns immediately on the next iteration.
                 _senderMre.Reset();
 
-                var outstandingBytes = _outstandingBytes;
                 // DateTime.Now calls have been a tiny bit expensive in the past so get a small saving by only
                 // calling once per loop.
                 DateTime now = DateTime.Now;
 
+                CheckRetransmitTimer(now);
+
+                var bytesInFlight = GetBytesInFlight();
+
                 bool dequeued = false;
-                int burstSize = (_inRetransmitMode || _inFastRecoveryMode || _congestionWindow < outstandingBytes || _receiverWindow == 0) ? 1 : _maxBurst;
+                int burstSize = (_inRetransmitMode || _inFastRecoveryMode || _congestionWindow < bytesInFlight || _receiverWindow == 0) ? 1 : _maxBurst;
                 int chunksSent = 0;
 
                 //logger.LogTrace($"SCTP sender burst size {burstSize}, in retransmit mode {_inRetransmitMode}, cwnd {_congestionWindow}, arwnd {_receiverWindow}.");
 
-                // Missing chunks from a SACK gap report take priority.
+                // Chunks marked for retransmission, by the timer or by SACK gap reports, take priority. Lowest TSN first: the receiver
+                // can deliver nothing past it, and until it has the association's first TSN it sends no SACK at all.
                 if (_missingChunks.Count > 0)
                 {
-                    foreach (var missing in _missingChunks)
+                    foreach (var missingTSN in _missingChunks.Where(x => x.Value >= RETRANSMIT_MISS_COUNT).Select(x => x.Key)
+                        .OrderBy(x => unchecked(x - _cumulativeAckTSN)))
                     {
-                        if (missing.Value >= 3)  // RFC4960 7.2.4 Fast retransmission
+                        if (!_unconfirmedChunks.TryGetValue(missingTSN, out var missingChunk))
                         {
-                            if (_unconfirmedChunks.TryGetValue(missing.Key, out var missingChunk))
-                            {
-                                missingChunk.LastSentAt = now;
-                                missingChunk.SendCount += 1;
-
-                                logger.LogTrace("SCTP resending missing data chunk for TSN {TSN}, data length {UserDataLength}, flags {ChunkFlags:X2}, send count {SendCount}.", missingChunk.TSN, missingChunk.UserData.Length, missingChunk.ChunkFlags, missingChunk.SendCount);
-
-                                _sendDataChunk(missingChunk);
-                                chunksSent++;
-                                _missingChunks.TryUpdate(missing.Key, 0, missing.Value);
-                            }
+                            // Acknowledged in the meantime.
+                            _missingChunks.TryRemove(missingTSN, out _);
+                            continue;
                         }
+
+                        // RFC4960 7.2.4 (3): a fast retransmit does not wait for the congestion window, everything else does.
+                        if (bytesInFlight + missingChunk.UserData.Length > _congestionWindow && !(_inFastRecoveryMode && chunksSent == 0))
+                        {
+                            break;
+                        }
+
+                        missingChunk.LastSentAt = now;
+                        missingChunk.SendCount += 1;
+                        // On its way again, so back to counting misses. Before the send: its SACK may arrive during the call.
+                        _missingChunks[missingTSN] = 0;
+                        if (!_unconfirmedChunks.ContainsKey(missingTSN))
+                        {
+                            // Acknowledged between the two lines above: leave no entry behind, it would keep this loop awake.
+                            _missingChunks.TryRemove(missingTSN, out _);
+                            continue;
+                        }
+                        bytesInFlight += (uint)missingChunk.UserData.Length;
+
+                        logger.LogTrace("SCTP retransmitting data chunk for TSN {TSN}, data length {DataLength}, flags {ChunkFlags:X2}, send count {SendCount}.", missingChunk.TSN, missingChunk.UserData.Length, missingChunk.ChunkFlags, missingChunk.SendCount);
+
+                        _sendDataChunk(missingChunk);
+                        chunksSent++;
+
                         if (chunksSent >= burstSize)
                         {
                             break;
@@ -609,45 +640,11 @@ namespace SIPSorcery.Net
                     }
                 }
 
-                // Check if there are any unconfirmed transactions that are due for a retransmit.
-                if (chunksSent < burstSize && _unconfirmedChunks.Count > 0)
-                {
-                    foreach (var chunk in _unconfirmedChunks.Values
-                        .Where(x => now.Subtract(x.LastSentAt).TotalMilliseconds > (_hasRoundTripTime ? _rto : _rtoInitialMilliseconds))
-                        .Take(burstSize - chunksSent))
-                    {
-                        chunk.LastSentAt = DateTime.Now;
-                        chunk.SendCount += 1;
-
-                        logger.LogTrace("SCTP retransmitting data chunk for TSN {TSN}, data length {DataLength}, flags {ChunkFlags}, send count {SendCount}.", chunk.TSN, chunk.UserData.Length, chunk.ChunkFlags, chunk.SendCount);
-
-                        _sendDataChunk(chunk);
-                        chunksSent++;
-                        
-                        if (!_inRetransmitMode)
-                        {
-                            logger.LogTrace("SCTP sender entering retransmit mode.");
-                            _inRetransmitMode = true;
-
-                            // When the T3-rtx timer expires on an address, SCTP should perform slow start.
-                            // RFC4960 7.2.3
-                            _slowStartThreshold = (uint)Math.Max(_congestionWindow / 2, 4 * _defaultMTU);
-                            _congestionWindow = _defaultMTU;
-
-                            // For the destination address for which the timer expires, set RTO <- RTO * 2("back off the timer")
-                            // RFC4960 6.3.3 E2
-                            if (_hasRoundTripTime)
-                            {
-                                _rto = Math.Min(_rtoMaximumMilliseconds, _rto * 2);
-                            }
-                        }
-                    }
-                }
                 // rfc4960 6.1: At any given time, the sender MUST NOT transmit new data to a given transport address
                 // if it has cwnd or more bytes of data outstanding to that transport address.
 
                 // Send any new data chunks that have not yet been sent.
-                if (chunksSent < burstSize && _sendQueue.Count > 0 && _congestionWindow > outstandingBytes)
+                if (chunksSent < burstSize && _sendQueue.Count > 0 && _congestionWindow > bytesInFlight)
                 {
                     while (chunksSent < burstSize && _sendQueue.TryDequeue(out var dataChunk))
                     {
@@ -683,13 +680,54 @@ namespace SIPSorcery.Net
         }
 
         /// <summary>
+        /// The retransmission timer (T3-rtx, RFC 4960 6.3.3). When it expires the timer backs off ONCE and everything outstanding is
+        /// marked to be sent again as the congestion window allows. Each lost chunk used to have a timer of its own, and the back off
+        /// was guarded by <see cref="_inRetransmitMode"/>, which every SACK clears: a flight of four lost chunks went out again after
+        /// about 1, 2, 4 and 8 seconds, with no new data in between.
+        /// </summary>
+        private void CheckRetransmitTimer(DateTime now)
+        {
+            double timeout = _hasRoundTripTime ? _rto : _rtoInitialMilliseconds;
+
+            // Chunks already marked are waiting for the congestion window, not for the timer.
+            if (!_unconfirmedChunks.Any(x => now.Subtract(x.Value.LastSentAt).TotalMilliseconds > timeout
+                && !(_missingChunks.TryGetValue(x.Key, out int misses) && misses >= RETRANSMIT_MISS_COUNT)))
+            {
+                return;
+            }
+
+            logger.LogTrace("SCTP retransmission timer expired after {Timeout}ms, {Count} chunks outstanding.", timeout, _unconfirmedChunks.Count);
+
+            _inRetransmitMode = true;
+            _inFastRecoveryMode = false;
+
+            // When the T3-rtx timer expires on an address, SCTP should perform slow start.
+            // RFC4960 7.2.3
+            _slowStartThreshold = (uint)Math.Max(_congestionWindow / 2, 4 * _defaultMTU);
+            _congestionWindow = _defaultMTU;
+
+            // For the destination address for which the timer expires, set RTO <- RTO * 2("back off the timer")
+            // RFC4960 6.3.3 E2
+            if (_hasRoundTripTime)
+            {
+                _rto = Math.Min(_rtoMaximumMilliseconds, _rto * 2);
+            }
+
+            // RFC4960 6.3.3 E3
+            foreach (var tsn in _unconfirmedChunks.Keys)
+            {
+                _missingChunks[tsn] = RETRANSMIT_MISS_COUNT;
+            }
+        }
+
+        /// <summary>
         /// Determines how many milliseconds the send thread should wait before the next send attempt.
         /// </summary>
         private int GetSendWaitMilliseconds()
         {
             if (_sendQueue.Count > 0 || _missingChunks.Count > 0)
             {
-                if (_receiverWindow > 0 && _congestionWindow > _outstandingBytes)
+                if (_receiverWindow > 0 && _congestionWindow > GetBytesInFlight())
                 {
                     return _burstPeriodMilliseconds;
                 }

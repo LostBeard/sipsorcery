@@ -360,7 +360,12 @@ namespace SIPSorcery.Net.UnitTests
         [Fact]
         public void StreamPacketsReceviedOutOfOrder()
         {
-            SctpDataReceiver receiver = new SctpDataReceiver(0, 0, uint.MaxValue);
+            // A stream starts at sequence number 0, so 65535 messages come first to reach the point where the sequence numbers wrap.
+            SctpDataReceiver receiver = new SctpDataReceiver(0, 0, uint.MaxValue - ushort.MaxValue);
+            for (uint i = 0; i < ushort.MaxValue; i++)
+            {
+                Assert.Single(receiver.OnDataChunk(new SctpDataChunk(false, true, true, uint.MaxValue - ushort.MaxValue + i, 0, (ushort)i, 0, new byte[] { 0x00 })));
+            }
 
             SctpDataChunk chunk0 = new SctpDataChunk(false, true, true, uint.MaxValue, 0, ushort.MaxValue, 0, new byte[] { 0x00 });
             SctpDataChunk chunk1 = new SctpDataChunk(false, true, true, 0, 0, 0, 0, new byte[] { 0x00 });
@@ -669,6 +674,28 @@ namespace SIPSorcery.Net.UnitTests
 
             Assert.NotNull(sack);
             Assert.Empty(sack.GapAckBlocks);
+        }
+
+        /// <summary>
+        /// The first message of an ordered stream is lost and the second arrives before it is sent again. The second has to wait
+        /// (RFC 4960 6.5: stream sequence numbers start at 0). It was delivered as the start of the stream, and the first message
+        /// was then kept as out of order for ever.
+        /// </summary>
+        [Fact]
+        public void FirstMessageOfStreamArrivesLate()
+        {
+            SctpDataReceiver receiver = new SctpDataReceiver(0, 1400, 0);
+
+            // Another stream, so that the association has its first TSN.
+            Assert.Single(receiver.OnDataChunk(new SctpDataChunk(false, true, true, 0, 1, 0, 0, new byte[] { 0x01 })));
+
+            var early = receiver.OnDataChunk(new SctpDataChunk(false, true, true, 2, 3, 1, 0, new byte[] { 0x33 }));
+            var late = receiver.OnDataChunk(new SctpDataChunk(false, true, true, 1, 3, 0, 0, new byte[] { 0x22 }));
+
+            Assert.Empty(early);
+            Assert.Equal(2, late.Count);
+            Assert.Equal(0, late[0].StreamSeqNum);
+            Assert.Equal(1, late[1].StreamSeqNum);
         }
     }
 }

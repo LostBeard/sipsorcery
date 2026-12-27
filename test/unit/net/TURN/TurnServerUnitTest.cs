@@ -95,6 +95,12 @@ namespace SIPSorcery.Net.UnitTests
         private static async Task SendStunMessage(NetworkStream stream, STUNMessage msg,
             byte[] hmacKey = null, bool addFingerprint = false)
         {
+            // An authenticated request names its user and realm (RFC 8489 9.2.4); the server has refused it without since 10.0.16.
+            if (hmacKey != null && !msg.Attributes.Any(a => a.AttributeType == STUNAttributeTypesEnum.Username))
+            {
+                msg.AddUsernameAttribute(TEST_USERNAME);
+                msg.Attributes.Add(new STUNAttribute(STUNAttributeTypesEnum.Realm, Encoding.UTF8.GetBytes(TEST_REALM)));
+            }
             var bytes = msg.ToByteBuffer(hmacKey, addFingerprint);
             await stream.WriteAsync(bytes, 0, bytes.Length);
             await stream.FlushAsync();
@@ -109,7 +115,7 @@ namespace SIPSorcery.Net.UnitTests
             int totalRead = 0;
             while (totalRead < 4)
             {
-                var read = await stream.ReadAsync(header, totalRead, 4 - totalRead);
+                var read = await stream.ReadAsync(header, totalRead, 4 - totalRead, cts.Token);
                 if (read == 0) throw new Exception("Connection closed");
                 totalRead += read;
             }
@@ -123,7 +129,7 @@ namespace SIPSorcery.Net.UnitTests
             totalRead = 0;
             while (totalRead < remaining)
             {
-                var read = await stream.ReadAsync(fullMsg, 4 + totalRead, remaining - totalRead);
+                var read = await stream.ReadAsync(fullMsg, 4 + totalRead, remaining - totalRead, cts.Token);
                 if (read == 0) throw new Exception("Connection closed");
                 totalRead += read;
             }
@@ -540,11 +546,12 @@ namespace SIPSorcery.Net.UnitTests
 
             // Client should receive ChannelData on the TCP stream
             var headerBuf = new byte[4];
-            stream.ReadTimeout = 3000;
+            // NetworkStream.ReadTimeout does nothing for ReadAsync: without a token a lost packet hung the whole run.
+            using var cts = new CancellationTokenSource(3000);
             int totalRead = 0;
             while (totalRead < 4)
             {
-                var read = await stream.ReadAsync(headerBuf, totalRead, 4 - totalRead);
+                var read = await stream.ReadAsync(headerBuf, totalRead, 4 - totalRead, cts.Token);
                 if (read == 0) throw new Exception("Connection closed");
                 totalRead += read;
             }
@@ -559,7 +566,7 @@ namespace SIPSorcery.Net.UnitTests
             totalRead = 0;
             while (totalRead < dataLen)
             {
-                var read = await stream.ReadAsync(dataBuf, totalRead, dataLen - totalRead);
+                var read = await stream.ReadAsync(dataBuf, totalRead, dataLen - totalRead, cts.Token);
                 if (read == 0) throw new Exception("Connection closed");
                 totalRead += read;
             }

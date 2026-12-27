@@ -523,11 +523,12 @@ namespace SIPSorcery.Net
 
                 if (!_streamLatestSeqNums.ContainsKey(frame.StreamID))
                 {
-                    // First frame for this stream.
-                    _streamLatestSeqNums.Add(frame.StreamID, frame.StreamSeqNum);
-                    sortedFrames.Add(frame);
+                    // First frame for this stream. Sequence numbers start at 0 (RFC 4960 6.5), so any other one waits for those before
+                    // it. It used to be delivered as the start of the stream, and the late first message was then never delivered.
+                    _streamLatestSeqNums.Add(frame.StreamID, ushort.MaxValue);
                 }
-                else if ((ushort)(_streamLatestSeqNums[frame.StreamID] + 1) == frame.StreamSeqNum)
+
+                if ((ushort)(_streamLatestSeqNums[frame.StreamID] + 1) == frame.StreamSeqNum)
                 {
                     // Expected seqnum for stream.
                     _streamLatestSeqNums[frame.StreamID] = frame.StreamSeqNum;
