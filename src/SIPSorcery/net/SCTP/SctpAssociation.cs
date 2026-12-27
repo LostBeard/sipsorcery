@@ -102,6 +102,9 @@ namespace SIPSorcery.Net
         /// </summary>
         private SctpDataSender _dataSender;
 
+        /// <summary>Whether the send thread is alive (tests).</summary>
+        internal bool IsSenderRunning => _dataSender?.IsRunning == true;
+
         /// <summary>
         /// T1 init timer to monitor an INIT request sent to a remote peer.
         /// </summary>
@@ -442,6 +445,7 @@ namespace SIPSorcery.Net
                             string abortReason = (chunk as SctpAbortChunk).GetAbortReason();
                             logger.LogWarning("SCTP packet ABORT chunk received from remote party, reason {AbortReason}.", abortReason);
                             _wasAborted = true;
+                            StopSending();
                             OnAbortReceived?.Invoke(abortReason);
                             break;
 
@@ -616,6 +620,7 @@ namespace SIPSorcery.Net
                         case var ct when ct == SctpChunkType.SHUTDOWN_COMPLETE &&
                                 (State == SctpAssociationState.ShutdownAckSent || State == SctpAssociationState.ShutdownSent):
                             _wasShutdown = true;
+                            StopSending();
                             SetState(SctpAssociationState.Closed);
                             break;
 
@@ -738,6 +743,12 @@ namespace SIPSorcery.Net
                 _dataSender.Close();
             }
         }
+
+        /// <summary>
+        /// Ends the send thread, for an association that is over whoever ended it. Only <see cref="Shutdown"/> and <see cref="Abort"/> did,
+        /// so the side whose peer left first kept its thread, and the resends of what was never acknowledged, for good.
+        /// </summary>
+        internal void StopSending() => _dataSender?.Close();
 
         /// <summary>
         /// Updates the state of the association.

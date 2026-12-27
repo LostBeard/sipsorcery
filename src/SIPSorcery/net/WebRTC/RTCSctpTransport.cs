@@ -199,6 +199,7 @@ namespace SIPSorcery.Net
                     {
                         RTCSctpAssociation?.Shutdown();
                     }
+                    RTCSctpAssociation?.StopSending();
                     _isClosed = true;
                 }
             }

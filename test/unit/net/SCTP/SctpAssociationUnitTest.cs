@@ -17,6 +17,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using SIPSorcery.Sys;
@@ -118,6 +119,21 @@ namespace SIPSorcery.Net.UnitTests
 
             Assert.True(tcs.Task.IsCompleted);
             Assert.Equal(message, await tcs.Task);
+        }
+
+        /// <summary>
+        /// An association that its peer aborts has to end its send thread. It ran on for the life of the process.
+        /// </summary>
+        [Fact]
+        public void AbortFromPeerEndsTheSendThread()
+        {
+            (var aAssoc, var bAssoc) = AssociationTestHelper.GetConnectedAssociations(logger, 1400);
+            Assert.True(SpinWait.SpinUntil(() => aAssoc.IsSenderRunning && bAssoc.IsSenderRunning, 2000), "the send threads did not start");
+
+            aAssoc.Abort(new SctpErrorUserInitiatedAbort { AbortReason = "test" });
+
+            Assert.True(SpinWait.SpinUntil(() => !aAssoc.IsSenderRunning, 1000), "the side that aborted still has its send thread");
+            Assert.True(SpinWait.SpinUntil(() => !bAssoc.IsSenderRunning, 1000), "the side that was aborted still has its send thread");
         }
 
         /// <summary>

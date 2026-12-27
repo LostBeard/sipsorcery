@@ -90,7 +90,12 @@ namespace SIPSorcery.Net
         private uint _initialTSN;
         private bool _gotFirstSACK;
         private bool _isStarted;
-        private bool _isClosed;
+        private volatile bool _isClosed;
+        private Thread _sendThread;
+
+        /// <summary>Whether the send thread is alive (tests).</summary>
+        internal bool IsRunning => _sendThread?.IsAlive == true;
+
         private int _lastAckedDataChunkSize;
         private bool _inRetransmitMode;
         private bool _inFastRecoveryMode;
@@ -406,9 +411,9 @@ namespace SIPSorcery.Net
             if (!_isStarted)
             {
                 _isStarted = true;
-                var sendThread = new Thread(DoSend);
-                sendThread.IsBackground = true;
-                sendThread.Start();
+                _sendThread = new Thread(DoSend);
+                _sendThread.IsBackground = true;
+                _sendThread.Start();
             }
         }
 
@@ -418,6 +423,8 @@ namespace SIPSorcery.Net
         public void Close()
         {
             _isClosed = true;
+            // The thread may be waiting for as long as the retransmission timer, up to a minute.
+            _senderMre.Set();
         }
 
         /// <summary>
@@ -673,7 +680,11 @@ namespace SIPSorcery.Net
                 //    $"outstanding bytes {_outstandingBytes}, send queue {_sendQueue.Count}, missing {_missingChunks.Count} "
                 //    + $"unconfirmed {_unconfirmedChunks.Count}.");
 
-                _senderMre.Wait(wait);
+                // Close sets the flag before the event, so an event that the Reset above wiped is not missed.
+                if (!_isClosed)
+                {
+                    _senderMre.Wait(wait);
+                }
             }
 
             logger.LogDebug("SCTP association data send thread stopped for association {AssociationID}.", _associationID);
