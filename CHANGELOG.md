@@ -9,6 +9,12 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 ## [10.0.23] - SpawnDev fork (unreleased)
 
 ### Fixed
+- **A socket that sent and received at the same time lost packets, for the rest of its life once it had begun.** The receive loop of `UdpReceiver`
+  said for a moment after every packet that it was not running, and `RTPChannel.Send` starts it when it is not, from any thread. A send in
+  that moment started a second loop on the same buffer: one packet was written over another before it was copied, so one was lost and the other
+  delivered twice, with no socket error. In a test with three sending threads 800 to 1,600 of 20,000 packets were lost; now none. The start is
+  now atomic and the loop keeps its state between two receives. `IceTcpReceiver` (TURN over TCP) had the same fault. Classes that derive
+  from `UdpReceiver` override `ReceiveNext` and `CanReceive` instead of `BeginReceiveFrom`.
 - **Several lost packets stopped an SCTP sender for many seconds.** Every lost chunk waited for a timeout of its own, and each one doubled the
   timeout for the next, because any SACK ended the mode that was meant to double it once. Four lost chunks went out again after 1, 3, 7 and
   15 s, with nothing new in between; now all after 1 s. When the timer expires it backs off once, and everything outstanding is sent again,

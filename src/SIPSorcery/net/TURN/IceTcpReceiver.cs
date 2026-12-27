@@ -32,25 +32,20 @@ public class IceTcpReceiver : UdpReceiver
         m_recvOffset = 0;
     }
 
-    /// <summary>
-    /// Starts the receive. This method returns immediately. An event will be fired in the corresponding "End" event to
-    /// return any data received.
-    /// </summary>
-    public override void BeginReceiveFrom()
+    /// <inheritdoc/>
+    protected override bool CanReceive => !m_isClosed && m_socket.Connected;
+
+    /// <inheritdoc/>
+    protected override void ReceiveNext()
     {
-        //Prevent call BeginReceiveFrom if it is already running or into invalid state
-        if ((m_isClosed || !m_socket.Connected) && m_isRunningReceive)
+        if (!CanReceive)
         {
             m_isRunningReceive = false;
-        }
-        if (m_isRunningReceive || m_isClosed || !m_socket.Connected)
-        {
             return;
         }
 
         try
         {
-            m_isRunningReceive = true;
             EndPoint recvEndPoint = m_addressFamily == AddressFamily.InterNetwork ? new IPEndPoint(IPAddress.Any, 0) : new IPEndPoint(IPAddress.IPv6Any, 0);
             var recvLength = m_recvBuffer.Length - m_recvOffset;
             //Discard fragmentation buffer as seems that we will have an incorrect result based in cached values
@@ -165,11 +160,8 @@ public class IceTcpReceiver : UdpReceiver
         }
         finally
         {
-            m_isRunningReceive = false;
-            if (!m_isClosed)
-            {
-                BeginReceiveFrom();
-            }
+            // Still running: the flag must not drop between two receives, see BeginReceiveFrom.
+            ReceiveNext();
         }
     }
 

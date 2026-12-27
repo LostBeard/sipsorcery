@@ -206,5 +206,84 @@ namespace SIPSorcery.Net.UnitTests
 
             logger.LogDebug("Test complete.");
         }
+
+        /// <summary>
+        /// A channel that sends from several threads while it receives has to deliver every packet once and unchanged. Send starts the
+        /// receive loop when it is not running, and the loop used to say so for a moment after every packet. A send in that moment
+        /// started a second loop on the same buffer, for good: one packet was written over another before it was copied, so one was
+        /// lost and its neighbour arrived twice, with no socket error.
+        /// </summary>
+        [Fact]
+        public async Task SendingWhileReceivingLosesNoPacket()
+        {
+            const int count = 20000, burst = 32, size = 1200;
+            var seen = new int[count];
+            int received = 0, damaged = 0;
+
+            RTPChannel receiving = new RTPChannel(false, IPAddress.Loopback);
+            RTPChannel sending = new RTPChannel(false, IPAddress.Loopback);
+            receiving.OnRTPDataReceived += (port, from, packet) =>
+            {
+                int n = packet.Length == size ? BitConverter.ToInt32(packet, 1) : -1;
+                if (n < 0 || n >= count || BitConverter.ToInt32(packet, size - 4) != n)
+                {
+                    Interlocked.Increment(ref damaged);
+                    return;
+                }
+                Interlocked.Increment(ref seen[n]);
+                Interlocked.Increment(ref received);
+            };
+            receiving.Start();
+            sending.Start();
+            var to = new IPEndPoint(IPAddress.Loopback, receiving.RTPPort);
+            var back = new IPEndPoint(IPAddress.Loopback, sending.RTPPort);
+
+            using var stop = new CancellationTokenSource();
+            var answering = new Task[3];
+            for (int i = 0; i < answering.Length; i++)
+            {
+                answering[i] = Task.Factory.StartNew(() =>
+                {
+                    var answer = new byte[] { 0x80, 1, 2, 3 };
+                    while (!stop.IsCancellationRequested)
+                    {
+                        receiving.Send(RTPChannelSocketsEnum.RTP, back, answer);
+                    }
+                }, TaskCreationOptions.LongRunning);
+            }
+
+            int gaveUp = 0;
+            for (int n = 0; n < count && gaveUp < 20; n++)
+            {
+                var packet = new byte[size];
+                packet[0] = 0x80;
+                BitConverter.GetBytes(n).CopyTo(packet, 1);
+                BitConverter.GetBytes(n).CopyTo(packet, size - 4);
+                Assert.Equal(SocketError.Success, sending.Send(RTPChannelSocketsEnum.RTP, to, packet));
+
+                // Never more on the way than the socket's buffer holds, so nothing may be lost there.
+                int sent = n + 1;
+                if (sent % burst == 0 && !SpinWait.SpinUntil(() => Volatile.Read(ref received) >= sent, 500))
+                {
+                    gaveUp++;
+                    Interlocked.Add(ref received, sent - Volatile.Read(ref received));
+                }
+            }
+            await Task.Delay(200);
+            stop.Cancel();
+            await Task.WhenAll(answering);
+            receiving.Close("normal");
+            sending.Close("normal");
+
+            int lost = 0, twice = 0;
+            foreach (int times in seen)
+            {
+                lost += times == 0 ? 1 : 0;
+                twice += times > 1 ? 1 : 0;
+            }
+            string said = $"{lost} lost, {twice} more than once, {damaged} damaged, gave up waiting {gaveUp} times";
+            logger.LogDebug("{Said}", said);
+            Assert.True(lost == 0 && twice == 0 && damaged == 0, said);
+        }
     }
 }

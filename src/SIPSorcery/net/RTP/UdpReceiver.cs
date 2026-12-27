@@ -52,6 +52,7 @@ public class UdpReceiver
     protected byte[] m_recvBuffer;
     protected bool m_isClosed;
     protected bool m_isRunningReceive;
+    private readonly object m_receiveLock = new object();
     protected IPEndPoint m_localEndPoint;
     protected AddressFamily m_addressFamily;
 
@@ -111,19 +112,37 @@ public class UdpReceiver
     /// </summary>
     public virtual void BeginReceiveFrom()
     {
-        //Prevent call BeginReceiveFrom if it is already running
-        if (m_isClosed && m_isRunningReceive)
+        // One loop only. There is a single receive buffer: with two receives pending, one packet is written over another before it is
+        // copied, so one is lost and the other delivered twice. RTPChannel.Send calls this from any thread when the loop is not
+        // running, and the loop used to clear the flag for a moment after every packet.
+        lock (m_receiveLock)
+        {
+            if (m_isRunningReceive || !CanReceive)
+            {
+                return;
+            }
+            m_isRunningReceive = true;
+        }
+        ReceiveNext();
+    }
+
+    /// <summary>Whether the socket is in a state to receive on.</summary>
+    protected virtual bool CanReceive => !m_isClosed;
+
+    /// <summary>
+    /// Starts the next receive of the running loop, or ends the loop when the socket can no longer receive. Only the loop itself and
+    /// <see cref="BeginReceiveFrom"/>, which starts it, may call this.
+    /// </summary>
+    protected virtual void ReceiveNext()
+    {
+        if (!CanReceive)
         {
             m_isRunningReceive = false;
-        }
-        if (m_isRunningReceive || m_isClosed)
-        {
             return;
         }
 
         try
         {
-            m_isRunningReceive = true;
             EndPoint recvEndPoint = m_addressFamily == AddressFamily.InterNetwork ? new IPEndPoint(IPAddress.Any, 0) : new IPEndPoint(IPAddress.IPv6Any, 0);
             m_socket.BeginReceiveFrom(m_recvBuffer, 0, m_recvBuffer.Length, SocketFlags.None, ref recvEndPoint, EndReceiveFrom, null);
         }
@@ -243,11 +262,8 @@ public class UdpReceiver
         }
         finally
         {
-            m_isRunningReceive = false;
-            if (!m_isClosed)
-            {
-                BeginReceiveFrom();
-            }
+            // Still running: the flag must not drop between two receives, see BeginReceiveFrom.
+            ReceiveNext();
         }
     }
 
