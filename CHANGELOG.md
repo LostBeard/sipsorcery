@@ -6,7 +6,7 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
-## [10.0.24] - SpawnDev fork (unreleased)
+## [10.0.24] - SpawnDev fork (2026-12-28)
 
 The SCTP sender (data channels). The numbers are from a simulated line, the same for every version (`SctpLinkUnitTest`).
 
@@ -24,7 +24,8 @@ The SCTP sender (data channels). The numbers are from a simulated line, the same
   TSN before it (RFC 9260 3.3.4), and the sender understands that from browsers too. The timers are those of the browsers: 500 ms until there is
   a round trip time (was 3 s), then at least 400 ms (was 1 s). Five packets over a line that loses 3 %, the worst of 200 runs: 33 s -> 1.7 s.
 - The receive window of the peer is respected for every packet, not only when it is closed.
-- Gap blocks of a SACK are checked before they are used.
+- **Security: a SACK with a gap block that ends at 65535 kept the receive thread in a loop for ever**, one core at full load, and the connection dead. Any
+  connected peer could send one. Gap blocks are checked now, and a report with one that cannot be true is ignored. Upstream has fixed this too.
 - The retransmission timer uses UTC. A change to or from daylight saving time moved it by an hour.
 
 ### Changed
