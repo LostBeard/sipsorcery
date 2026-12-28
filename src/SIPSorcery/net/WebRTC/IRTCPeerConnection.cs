@@ -370,9 +370,8 @@ namespace SIPSorcery.Net
         public bool X_UseRsaForDtlsCertificate;
 
         /// <summary>
-        /// Chunks the SCTP sender may send per burst (0 = the RFC 4960 default of 4). The sender's throughput is capped at about <c>MaxBurst * 1300 B / RTT</c>, so the default
-        /// moves only ~170 KB/s on a LAN with a 30 ms round trip (measured 2026-10-15 uploading audio to a Reachy Mini). Raise it (32 to 64) for a peer known to be on the same LAN;
-        /// leave it for paths over the public internet.
+        /// Chunks the SCTP sender may send for each SACK (0 = the RFC 4960 default of 4). There is no need to change it: up to 10.0.23 it limited the throughput, because
+        /// SACKs that came together counted as one.
         /// </summary>
         public int X_SctpMaxBurst;
 

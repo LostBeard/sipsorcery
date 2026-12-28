@@ -615,7 +615,7 @@ namespace SIPSorcery.Net.UnitTests
 
             receiver.OnDataChunk(new SctpDataChunk(true, true, true, initialTSN + 1, 0, 0, 0, new byte[] { 0x44 }));
             Assert.Null(receiver.CumulativeAckTSN);
-            Assert.Null(receiver.GetSackChunk());
+            AssertFirstMissing(receiver.GetSackChunk(), initialTSN, 2);
         }
 
         /// <summary>
@@ -633,7 +633,7 @@ namespace SIPSorcery.Net.UnitTests
             // Skip initial DATA chunk.
             receiver.OnDataChunk(new SctpDataChunk(true, true, true, initialTSN + 1, 0, 0, 0, new byte[] { 0x44 }));
             Assert.Null(receiver.CumulativeAckTSN);
-            Assert.Null(receiver.GetSackChunk());
+            AssertFirstMissing(receiver.GetSackChunk(), initialTSN, 2);
 
             // Give the receiver the initial DATA chunk.
             receiver.OnDataChunk(new SctpDataChunk(true, true, true, initialTSN, 0, 0, 0, new byte[] { 0x44 }));
@@ -660,11 +660,11 @@ namespace SIPSorcery.Net.UnitTests
             // Skip initial DATA chunk.
             receiver.OnDataChunk(new SctpDataChunk(true, true, true, initialTSN + 1, 0, 0, 0, new byte[] { 0x44 }));
             Assert.Null(receiver.CumulativeAckTSN);
-            Assert.Null(receiver.GetSackChunk());
+            AssertFirstMissing(receiver.GetSackChunk(), initialTSN, 2);
 
             receiver.OnDataChunk(new SctpDataChunk(true, true, true, initialTSN + 2, 0, 0, 0, new byte[] { 0x44 }));
             Assert.Null(receiver.CumulativeAckTSN);
-            Assert.Null(receiver.GetSackChunk());
+            AssertFirstMissing(receiver.GetSackChunk(), initialTSN, 3);
 
             // Give the receiver the initial DATA chunk.
             receiver.OnDataChunk(new SctpDataChunk(true, true, true, initialTSN, 0, 0, 0, new byte[] { 0x44 }));
@@ -696,6 +696,35 @@ namespace SIPSorcery.Net.UnitTests
             Assert.Equal(2, late.Count);
             Assert.Equal(0, late[0].StreamSeqNum);
             Assert.Equal(1, late[1].StreamSeqNum);
+        }
+
+        /// <summary>
+        /// Two gaps, one before and one after the TSN wraps to zero: the blocks come in the order of the chunks, not of the numbers.
+        /// </summary>
+        [Fact]
+        public void GapBlocksAcrossTheWrap_InOrder()
+        {
+            const uint initialTSN = uint.MaxValue - 4;
+            SctpDataReceiver receiver = new SctpDataReceiver(0, 1400, initialTSN);
+            foreach (uint offset in new uint[] { 0, 2, 3, 7, 8 })
+            {
+                receiver.OnDataChunk(new SctpDataChunk(true, true, true, unchecked(initialTSN + offset), 0, 0, 0, new byte[] { 0x44 }));
+            }
+
+            var blocks = receiver.GetSackChunk().GapAckBlocks;
+            Assert.Equal(new[] { (2, 3), (7, 8) }, blocks.Select(b => ((int)b.Start, (int)b.End)));
+        }
+
+        /// <summary>
+        /// RFC 9260 3.3.4: while the first DATA chunk is missing the SACK acknowledges the initial TSN minus one, and reports what came after it.
+        /// </summary>
+        private static void AssertFirstMissing(SctpSackChunk sack, uint initialTSN, ushort end)
+        {
+            Assert.NotNull(sack);
+            Assert.Equal(unchecked(initialTSN - 1), sack.CumulativeTsnAck);
+            var block = Assert.Single(sack.GapAckBlocks);
+            Assert.Equal(2, block.Start);
+            Assert.Equal(end, block.End);
         }
     }
 }

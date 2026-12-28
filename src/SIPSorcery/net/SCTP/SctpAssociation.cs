@@ -127,13 +127,9 @@ namespace SIPSorcery.Net
         public ulong SendBufferedAmount => _dataSender?.BufferedAmount ?? 0;
 
         /// <summary>
-        /// Per-association cap on chunks sent per burst period (RFC 4960 §7.2.2).
-        /// Default = <see cref="SctpDataSender.MAX_BURST"/> (4). Raise for loopback / LAN
-        /// deployments where the RFC default caps throughput at
-        /// <c>MAX_BURST * MTU / RTT</c> below link capacity; leave at the default for any
-        /// path that might traverse the public internet (the RFC default prevents bursty
-        /// senders from overwhelming narrow links). Typical tuning for sub-10ms-RTT links:
-        /// <c>MaxBurst = 32</c>. Effect is immediate on the next burst-period tick.
+        /// Per-association cap on chunks sent in answer to one SACK, and per burst period while none
+        /// arrives (RFC 4960 6.1 D). Default = <see cref="SctpDataSender.MAX_BURST"/> (4), as in browsers.
+        /// There is no need to change it: the congestion window decides how much is under way.
         /// </summary>
         public int MaxBurst
         {
@@ -154,9 +150,7 @@ namespace SIPSorcery.Net
         /// <summary>
         /// Milliseconds the sender thread waits between bursts when no SACK chunks arrive
         /// to wake it early. Default = <see cref="SctpDataSender.BURST_PERIOD_MILLISECONDS"/>
-        /// (50). Lower values (e.g. 10) can help throughput on very-low-RTT links when
-        /// paired with a raised <see cref="MaxBurst"/>. Lower than ~5 ms risks CPU churn
-        /// for negligible throughput gain.
+        /// (50).
         /// </summary>
         public int BurstPeriodMilliseconds
         {

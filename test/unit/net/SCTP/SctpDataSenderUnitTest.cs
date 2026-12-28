@@ -15,6 +15,7 @@
 
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading;
@@ -65,31 +66,62 @@ namespace SIPSorcery.Net.UnitTests
         }
 
         /// <summary>
-        /// Tests that the congestion window gets filled up.
+        /// Tests that the congestion window gets filled up, and no further: the next chunk waits for a SACK.
         /// </summary>
         [Fact]
-        public async Task FillCongestionWindow()
+        public void FillCongestionWindow()
         {
-            uint arwnd = SctpAssociation.DEFAULT_ADVERTISED_RECEIVE_WINDOW;
             ushort mtu = 1400;
+            int sent = 0;
+            SctpDataSender sender = new SctpDataSender("dummy", (chunk) => sent++, mtu, 0, SctpAssociation.DEFAULT_ADVERTISED_RECEIVE_WINDOW);
+            sender._clock = () => new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
-            Action<SctpDataChunk> blackholeSender = (chunk) => { };
+            Assert.Equal(SctpDataSender.INITIAL_WINDOW_PACKETS * mtu, sender._congestionWindow);
 
-            SctpDataSender sender = new SctpDataSender("dummy", blackholeSender, mtu, 0, arwnd);
-            sender.StartSending();
+            for (int i = 0; i < 40; i++)
+            {
+                sender.SendData(0, 0, new byte[mtu]);
+            }
+            for (int i = 0; i < 20; i++)
+            {
+                sender.SendDue();
+            }
 
-            Assert.Equal(SctpDataSender.CONGESTION_WINDOW_FACTOR, sender._congestionWindow);
+            Assert.Equal((int)SctpDataSender.INITIAL_WINDOW_PACKETS, sent);
+            Assert.Equal(sender._congestionWindow, sender._outstandingBytes);
+        }
 
-            var buffer = new byte[mtu];
-            
-            sender.SendData(0, 0, buffer);
-            sender.SendData(0, 0, buffer);
-            sender.SendData(0, 0, buffer);
-            sender.SendData(0, 0, buffer);
+        /// <summary>The peer's receive window is respected, and one chunk asks whether a closed one has opened again.</summary>
+        [Fact]
+        public void ReceiveWindow_IsNotOverrun()
+        {
+            ushort mtu = 1000;
+            int sent = 0;
+            SctpDataSender sender = new SctpDataSender("dummy", (chunk) => sent++, mtu, 0, 3500);
+            sender._clock = () => new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            for (int i = 0; i < 40; i++)
+            {
+                sender.SendData(0, 0, new byte[mtu]);
+            }
+            for (int i = 0; i < 20; i++)
+            {
+                sender.SendDue();
+            }
+            Assert.Equal(3, sent);
 
-            await Task.Delay(100);
+            sender.GotSack(new SctpSackChunk(2, 0));
+            for (int i = 0; i < 20; i++)
+            {
+                sender.SendDue();
+            }
+            Assert.Equal(4, sent);
 
-            Assert.True(sender._congestionWindow < sender._outstandingBytes);
+            sender.GotSack(new SctpSackChunk(3, 5000));
+            for (int i = 0; i < 20; i++)
+            {
+                sender.SendDue();
+            }
+            Assert.Equal(9, sent);
         }
 
         /// <summary>
@@ -215,46 +247,6 @@ namespace SIPSorcery.Net.UnitTests
         }
 
         /// <summary>
-        /// Tests that the congestion window increases in slow start mode.
-        /// </summary>
-        [Fact(Skip = "Regularly failing on AppVeyor CI.")]
-        public async Task IncreaseCongestionWindowSlowStart()
-        {
-            uint arwnd = SctpAssociation.DEFAULT_ADVERTISED_RECEIVE_WINDOW;
-            ushort mtu = 1400;
-            uint initialTSN = 0;
-
-            SctpDataReceiver receiver = new SctpDataReceiver(arwnd, mtu, initialTSN);
-            SctpDataSender sender = new SctpDataSender("dummy", null, mtu, initialTSN, arwnd);
-            sender._burstPeriodMilliseconds = 1;
-
-            Action<SctpDataChunk> reluctantSender = (chunk) =>
-            {
-                if (chunk.TSN % 5 == 0)
-                {
-                    receiver.OnDataChunk(chunk);
-                    sender.GotSack(receiver.GetSackChunk());
-                }
-            };
-
-            sender._sendDataChunk = reluctantSender;
-            sender.StartSending();
-
-            Assert.Equal(SctpDataSender.CONGESTION_WINDOW_FACTOR, sender._congestionWindow);
-
-            var buffer = new byte[mtu];
-
-            for (int i = 0; i <= 10; i++)
-            {
-                sender.SendData(0, 0, buffer);
-            }
-
-            await Task.Delay(100);
-
-            Assert.Equal(SctpDataSender.CONGESTION_WINDOW_FACTOR + mtu, sender._congestionWindow);
-        }
-
-        /// <summary>
         /// A whole flight is lost once and everything sent again arrives. RFC 4960 6.3.3: the retransmission timer doubles once
         /// when it expires, and all outstanding chunks go out again as the congestion window allows. The sender left retransmit
         /// mode at every SACK and doubled the timer again for the next lost chunk, so they went out after about 1, 2, 4 and 8
@@ -313,6 +305,156 @@ namespace SIPSorcery.Net.UnitTests
             Assert.Equal((int)lost, dropped);
             Assert.True(receiver.CumulativeAckTSN == warmUp + lost - 1, $"never recovered: {said}");
             Assert.True(sw.ElapsedMilliseconds < 3000, $"one timer expiry should recover the flight: {said}");
+        }
+
+        /// <summary>
+        /// A sender that has sent a flight of <paramref name="count"/> chunks at once. There is no send thread and no time passes: the test
+        /// gives the acknowledgements and calls <see cref="SctpDataSender.SendDue"/> itself.
+        /// </summary>
+        private static (SctpDataSender Sender, List<SctpDataChunk> Sent) SendFlight(int count, uint initialTSN)
+        {
+            ushort mtu = 1000;
+            var sent = new List<SctpDataChunk>();
+            SctpDataSender sender = new SctpDataSender("flight", sent.Add, mtu, initialTSN, SctpAssociation.DEFAULT_ADVERTISED_RECEIVE_WINDOW);
+            sender._clock = () => new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            sender._congestionWindow = 100000;
+            sender._maxBurst = count;
+            for (int i = 0; i < count; i++)
+            {
+                sender.SendData(0, 0, new byte[mtu]);
+            }
+            sender.SendDue();
+            Assert.Equal(count, sent.Count);
+            return (sender, sent);
+        }
+
+        private static void Sack(SctpDataSender sender, uint cumulativeTsnAck, params (int Start, int End)[] blocks)
+        {
+            var sack = new SctpSackChunk(cumulativeTsnAck, SctpAssociation.DEFAULT_ADVERTISED_RECEIVE_WINDOW);
+            sack.GapAckBlocks.AddRange(blocks.Select(b => new SctpTsnGapBlock { Start = (ushort)b.Start, End = (ushort)b.End }));
+            sender.GotSack(sack);
+            sender.SendDue();
+        }
+
+        /// <summary>
+        /// RFC 4960 7.2.4 (5): one chunk of a flight is lost. Until its second copy arrives, every further SACK of that flight still reports
+        /// it missing, and that is no reason for a third. The sender started to count again and sent one copy for each three SACKs.
+        /// If the second copy is lost too, SACKs for what was sent after it say so, without waiting for the timer.
+        /// </summary>
+        [Fact]
+        public void LostChunk_SentAgainOncePerLoss()
+        {
+            const uint first = 100, lost = 103;
+            const int flight = 24;
+            var (sender, sent) = SendFlight(flight, first);
+            int Copies() => sent.Count(c => c.TSN == lost);
+
+            Sack(sender, lost - 1);
+            for (int end = 2; end <= flight - 3; end++)
+            {
+                Sack(sender, lost - 1, (2, end));
+            }
+            Assert.Equal(2, Copies());
+
+            int before = sent.Count;
+            for (int i = 0; i < 4; i++)
+            {
+                sender.SendData(0, 0, new byte[1000]);
+                sender.SendDue();
+            }
+            Assert.Equal(before + 4, sent.Count); // new data goes on during the recovery
+
+            for (int end = flight - 2; end <= flight; end++)
+            {
+                Assert.Equal(2, Copies());
+                Sack(sender, lost - 1, (2, end));
+            }
+            Assert.Equal(3, Copies());
+        }
+
+        /// <summary>
+        /// RFC 4960 7.2.3 and 7.2.4: a loss reported by SACKs halves the window, once for everything that was under way. It fell to one
+        /// packet, as if the timer had expired, and a second loss of the same flight cut it again.
+        /// </summary>
+        [Fact]
+        public void TwoLossesOfOneFlight_HalveTheWindowOnce()
+        {
+            var (sender, sent) = SendFlight(24, 0);
+
+            // 3 is lost and 20 is lost. 3 is repaired while the SACKs have not come as far as 20 yet.
+            Sack(sender, 2);
+            for (int end = 2; end <= 5; end++)
+            {
+                Sack(sender, 2, (2, end));
+            }
+            Assert.Equal(2, sent.Count(c => c.TSN == 3));
+            Assert.Equal(50000u, sender._congestionWindow);
+            Sack(sender, 19);
+            for (int end = 2; end <= 4; end++)
+            {
+                Sack(sender, 19, (2, end));
+            }
+            Assert.Equal(2, sent.Count(c => c.TSN == 20));
+            Assert.Equal(50000u, sender._congestionWindow);
+        }
+
+        /// <summary>A connection that sends little learns nothing about the line: its window stays as it is (RFC 4960 7.2.1).</summary>
+        [Fact]
+        public void LittleData_WindowDoesNotGrow()
+        {
+            var (sender, sent) = SendFlight(1, 0);
+            for (uint tsn = 0; tsn < 200; tsn++)
+            {
+                Sack(sender, tsn);
+                sender.SendData(0, 0, new byte[1000]);
+                sender.SendDue();
+            }
+            Assert.Equal(201, sent.Count);
+            Assert.Equal(100000u, sender._congestionWindow);
+        }
+
+        /// <summary>
+        /// The first chunk of the association is lost. A browser then acknowledges the TSN before it, with the rest as gaps; the sender
+        /// ignored that and waited for its first timer, three seconds.
+        /// </summary>
+        [Theory]
+        [InlineData(1000u)]
+        [InlineData(0u)]
+        public void FirstChunkLost_PeerReportsIt_SentAgainAtOnce(uint first)
+        {
+            var (sender, sent) = SendFlight(8, first);
+            for (int end = 2; end <= 4; end++)
+            {
+                Sack(sender, unchecked(first - 1), (2, end));
+            }
+            Assert.Equal(2, sent.Count(c => c.TSN == first));
+        }
+
+        /// <summary>Gap blocks out of order count as well: earlier versions send them so where the TSN wraps to zero.</summary>
+        [Fact]
+        public void GapBlocksOutOfOrder_AllCount()
+        {
+            var (sender, _) = SendFlight(8, 100);
+            Sack(sender, 100, (6, 7), (2, 3));
+            Assert.Equal(3000u, sender._outstandingBytes);
+        }
+
+        /// <summary>Gap blocks that no receiver can mean are ignored, and the sender goes on.</summary>
+        [Theory]
+        [InlineData(2, 65535)]
+        [InlineData(65535, 65535)]
+        [InlineData(5, 4)]
+        [InlineData(0, 0)]
+        public async Task InvalidGapBlock_Ignored(int start, int end)
+        {
+            var (sender, _) = SendFlight(8, 100);
+            Sack(sender, 101);
+            var bad = Task.Factory.StartNew(() => Sack(sender, 101, (start, end)), TaskCreationOptions.LongRunning);
+            Assert.True(await Task.WhenAny(bad, Task.Delay(3000)) == bad, "the SACK is still being processed after 3 s");
+            await bad;
+            Assert.Equal(6000u, sender._outstandingBytes);
+            Sack(sender, 107);
+            Assert.Equal(0u, sender._outstandingBytes);
         }
     }
 }

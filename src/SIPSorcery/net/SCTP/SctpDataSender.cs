@@ -30,29 +30,18 @@ namespace SIPSorcery.Net
     {
         public const ushort DEFAULT_SCTP_MTU = 1300;
 
-        public const uint CONGESTION_WINDOW_FACTOR = 4380;
+        /// <summary>
+        /// The congestion window at the start, in packets. RFC 4960 7.2.1 has 4380 bytes; this is what browsers (dcsctp) and TCP (RFC 6928) use.
+        /// </summary>
+        public const uint INITIAL_WINDOW_PACKETS = 10;
 
         /// <summary>
-        /// Used to limit the number of packets that are sent at any one time, i.e. when 
-        /// the transmit timer fires do not send more than this many packets.
-        /// </summary>
-        /// <summary>
-        /// RFC 4960 §7.2.2 default cap on chunks sent per burst period. Value retained as a
-        /// const for API back-compat and for callers that want the spec value as a baseline;
-        /// the active limit actually used by the send loop is the instance field
-        /// <see cref="_maxBurst"/>, which defaults to this value but can be tuned per-
-        /// association for deployments where the spec default is overly conservative (e.g.
-        /// loopback / LAN where MAX_BURST * MTU / RTT caps throughput below link capacity).
-        /// See <see cref="SctpAssociation.MaxBurst"/>.
+        /// The default for <see cref="_maxBurst"/>. RFC 4960 6.1 D.
         /// </summary>
         public const int MAX_BURST = 4;
 
         /// <summary>
-        /// Active per-association cap on chunks sent per burst period. Defaults to
-        /// <see cref="MAX_BURST"/> (4). Set higher (e.g. 32) via
-        /// <see cref="SctpAssociation.MaxBurst"/> when the link is known to be loopback /
-        /// LAN / low-latency and the RFC-default ceiling is under-provisioned. Leave at
-        /// the default for public-internet WAN paths.
+        /// How many chunks may be sent in answer to one SACK, and in one burst period while none arrives. See <see cref="SctpAssociation.MaxBurst"/>.
         /// </summary>
         internal int _maxBurst = MAX_BURST;
 
@@ -64,14 +53,21 @@ namespace SIPSorcery.Net
         public const int BURST_PERIOD_MILLISECONDS = 50;
 
         /// <summary>
-        /// Retransmission timeout initial value.
+        /// Retransmission timeout until there is a round trip time. This, the minimum and the variance are those of the browsers (dcsctp). With
+        /// the 3 seconds of RFC 4960 one packet lost while a connection starts held it up for that long, and two in a row for twice that.
         /// </summary>
-        public const int RTO_INITIAL_SECONDS = 3;
+        public const int RTO_INITIAL_MILLISECONDS = 500;
 
         /// <summary>
-        /// The minimum value for the Retransmission timeout.
+        /// The minimum value for the Retransmission timeout. Longer than a peer may hold back a SACK, 200 ms.
         /// </summary>
-        public const int RTO_MIN_SECONDS = 1;
+        public const int RTO_MIN_MILLISECONDS = 400;
+
+        /// <summary>
+        /// What the retransmission timeout leaves on top of the smoothed round trip time at least. On a steady line the measured variance goes to
+        /// zero, and then a SACK that is held back for a moment would look like a loss.
+        /// </summary>
+        private const double RTO_MIN_VARIANCE_MILLISECONDS = 220;
 
         /// <summary>
         /// The maximum value for the Retransmission timeout.
@@ -96,11 +92,36 @@ namespace SIPSorcery.Net
         /// <summary>Whether the send thread is alive (tests).</summary>
         internal bool IsRunning => _sendThread?.IsAlive == true;
 
-        private int _lastAckedDataChunkSize;
+        /// <summary>User data bytes that the SACK being processed acknowledged for the first time.</summary>
+        private uint _newlyAckedBytes;
+
+        /// <summary>Whether data was left waiting for the congestion window when the send thread was last through.</summary>
+        private volatile bool _isWindowFull;
+
+        /// <summary>The shortest round trip so far and the last one, in milliseconds.</summary>
+        private double _minRoundTripTime = double.MaxValue, _lastRoundTripTime;
+
+        /// <summary>
+        /// Whether packets wait on the way: the last round trip took clearly longer than the shortest one. The margin is that of HyStart (RFC 9406),
+        /// an eighth, between 4 and 16 ms.
+        /// </summary>
+        private bool IsQueueing => _lastRoundTripTime > _minRoundTripTime + Math.Min(16, Math.Max(4, _minRoundTripTime / 8));
+
+        /// <summary>The window that losses without a queue lead back to, a tenth less with each. Zero when the last loss was of another kind.</summary>
+        private uint _windowBeforeLoss;
+
+        /// <summary>RFC4960 7.2.2, "partial_bytes_acked".</summary>
+        private uint _partialBytesAcked;
         private bool _inRetransmitMode;
         private bool _inFastRecoveryMode;
         private uint _fastRecoveryExitPoint;
         private ManualResetEventSlim _senderMre = new ManualResetEventSlim();
+
+        /// <summary>The time. UTC: the local time jumps by an hour twice a year, and the retransmission timer with it. Tests set their own.</summary>
+        internal Func<DateTime> _clock = () => DateTime.UtcNow;
+
+        /// <summary>SACKs that have arrived since the send thread last looked.</summary>
+        private int _sacksToAnswer;
 
         /// <summary>
         /// Congestion control window (cwnd, in bytes), which is adjusted by
@@ -115,6 +136,9 @@ namespace SIPSorcery.Net
         /// chunks sent to it.
         /// </summary>
         internal uint _receiverWindow;
+
+        /// <summary>The window the remote peer advertised last. What is outstanding has to fit in it.</summary>
+        private uint _remoteARwnd;
 
         /// <summary>
         /// Slow-start threshold (ssthresh, in bytes), which is used by the
@@ -135,21 +159,27 @@ namespace SIPSorcery.Net
         /// Retransmission timeout. 
         /// See https://datatracker.ietf.org/doc/html/rfc4960#section-6.3.1
         /// </summary>
-        internal double _rto = RTO_INITIAL_SECONDS * 1000;
-        internal int _rtoInitialMilliseconds = RTO_INITIAL_SECONDS * 1000;
-        internal int _rtoMinimumMilliseconds = RTO_MIN_SECONDS * 1000;
+        internal double _rto = RTO_INITIAL_MILLISECONDS;
+        internal int _rtoInitialMilliseconds = RTO_INITIAL_MILLISECONDS;
+        internal int _rtoMinimumMilliseconds = RTO_MIN_MILLISECONDS;
         internal int _rtoMaximumMilliseconds = RTO_MAX_SECONDS * 1000;
         private bool _hasRoundTripTime;
         private double _smoothedRoundTripTime; // "SRTT"
         private double _roundTripTimeVariation; // "RTTVAR"
+        private DateTime _oldestSentAt; // of the chunks the retransmission timer runs for, when it last looked
         private double _rtoAlpha = 0.125; // Suggested value in rfc4960#section-15
         private double _rtoBeta = 0.25; // Suggested value in rfc4960#section-15
 
         /// <summary>
         /// A count of the bytes currently in-flight to the remote peer.
         /// </summary>
-        internal uint _outstandingBytes =>
-            (uint)(_unconfirmedChunks.Sum(x => x.Value.UserData.Length));
+        internal uint _outstandingBytes => (uint)Math.Max(0, Interlocked.Read(ref _unconfirmedBytes));
+
+        /// <summary>
+        /// Running total of the user data in <see cref="_unconfirmedChunks"/>. It is asked for several times for every SACK and every round of the
+        /// send thread, and the window of a browser holds 4,000 chunks.
+        /// </summary>
+        private long _unconfirmedBytes;
 
         /// <summary>The miss count at which a chunk is due to be sent again (RFC 4960 7.2.4, the third miss indication).</summary>
         private const int RETRANSMIT_MISS_COUNT = 3;
@@ -158,13 +188,26 @@ namespace SIPSorcery.Net
         /// The bytes that count against the congestion window: <see cref="_outstandingBytes"/> without the chunks marked for
         /// retransmission. Those are taken as lost, so they are no longer on their way (RFC 4960 6.3.3 and 7.2.4).
         /// </summary>
-        private uint GetBytesInFlight() =>
-            (uint)(_unconfirmedChunks.Sum(x => _missingChunks.TryGetValue(x.Key, out int misses) && misses >= RETRANSMIT_MISS_COUNT ? 0 : x.Value.UserData.Length));
+        private uint GetBytesInFlight()
+        {
+            long lost = 0;
+            foreach (var missing in _missingChunks)
+            {
+                if (missing.Value >= RETRANSMIT_MISS_COUNT && _unconfirmedChunks.TryGetValue(missing.Key, out var chunk))
+                {
+                    lost += chunk.UserData.Length;
+                }
+            }
+            return (uint)Math.Max(0, _outstandingBytes - lost);
+        }
 
         /// <summary>
         /// The TSN that the remote peer has acknowledged.
         /// </summary>
         private uint _cumulativeAckTSN;
+
+        /// <summary>The highest TSN sent so far. Written by the send thread, before the chunk goes out.</summary>
+        private volatile uint _highestSentTSN;
 
         /// <summary>
         /// Keeps track of the sequence numbers for each of the streams being
@@ -224,11 +267,12 @@ namespace SIPSorcery.Net
             _defaultMTU = defaultMTU > 0 ? defaultMTU : DEFAULT_SCTP_MTU;
             _initialTSN = initialTSN;
             TSN = initialTSN;
+            _highestSentTSN = unchecked(initialTSN - 1);
             _initialRemoteARwnd = remoteARwnd;
             _receiverWindow = remoteARwnd;
+            _remoteARwnd = remoteARwnd;
 
-            // RFC4960 7.2.1 (point 1)
-            _congestionWindow = (uint)(Math.Min(4 * _defaultMTU, Math.Max(2 * _defaultMTU, CONGESTION_WINDOW_FACTOR)));
+            _congestionWindow = INITIAL_WINDOW_PACKETS * _defaultMTU;
 
             // RFC4960 7.2.1 (point 3)
             _slowStartThreshold = _initialRemoteARwnd;
@@ -237,6 +281,9 @@ namespace SIPSorcery.Net
         public void SetReceiverWindow(uint remoteARwnd)
         {
             _initialRemoteARwnd = remoteARwnd;
+            _slowStartThreshold = remoteARwnd;
+            _remoteARwnd = remoteARwnd;
+            _receiverWindow = remoteARwnd;
         }
 
         /// <summary>
@@ -253,6 +300,10 @@ namespace SIPSorcery.Net
                     _inRetransmitMode = false;
                 }
 
+                uint cumulativeAckBefore = _cumulativeAckTSN;
+                bool isFirstSACK = !_gotFirstSACK;
+                _newlyAckedBytes = 0;
+
                 unchecked
                 {
                     uint maxTSNDistance = SctpDataReceiver.GetDistance(_cumulativeAckTSN, TSN);
@@ -266,19 +317,28 @@ namespace SIPSorcery.Net
                         {
                             UpdateRoundTripTime(result);
                         }
-
-                        _lastAckedDataChunkSize = result.UserData.Length;
                     }
 
                     if (!_gotFirstSACK)
                     {
-                        if (SctpDataReceiver.GetDistance(_initialTSN, sack.CumulativeTsnAck) < maxTSNDistance
+                        if (sack.CumulativeTsnAck == _initialTSN - 1)
+                        {
+                            // The association's first chunk is missing, the gap blocks say what has arrived (RFC 4960 3.3.4).
+                            _gotFirstSACK = true;
+                            _cumulativeAckTSN = sack.CumulativeTsnAck;
+                            cumAckTSNBeforeSackProcessing = _cumulativeAckTSN;
+                        }
+                        else if (SctpDataReceiver.GetDistance(_initialTSN, sack.CumulativeTsnAck) < maxTSNDistance
                             && SctpDataReceiver.IsNewerOrEqual(_initialTSN, sack.CumulativeTsnAck))
                         {
                             logger.LogTrace("SCTP first SACK remote peer TSN ACK {CumulativeTsnAck} next sender TSN {TSN}, arwnd {ARwnd} (gap reports {GapAckBlocksCount}).", sack.CumulativeTsnAck, TSN, sack.ARwnd, sack.GapAckBlocks.Count);
                             _gotFirstSACK = true;
                             _cumulativeAckTSN = _initialTSN;
                             RemoveAckedUnconfirmedChunks(sack.CumulativeTsnAck);
+                        }
+                        else
+                        {
+                            processGapReports = false; // nothing to count the blocks from
                         }
                     }
                     else
@@ -315,8 +375,7 @@ namespace SIPSorcery.Net
                         // Ensure that we stop sending the duplicate.
                         foreach (uint duplicateTSN in sack.DuplicateTSN)
                         {
-                            _unconfirmedChunks.TryRemove(duplicateTSN, out _);
-                            _missingChunks.TryRemove(duplicateTSN, out _);
+                            RemoveAckedChunk(duplicateTSN);
                         }
                     }
 
@@ -325,7 +384,7 @@ namespace SIPSorcery.Net
                     if (processGapReports && sack.GapAckBlocks.Count > 0)
                     {
                         bool didIncrementCumAckTSN = SctpDataReceiver.IsNewer(cumAckTSNBeforeSackProcessing, _cumulativeAckTSN);
-                        ProcessGapReports(sack.GapAckBlocks, maxTSNDistance, didIncrementCumAckTSN);
+                        ProcessGapReports(sack.GapAckBlocks, didIncrementCumAckTSN);
                     }
 
                     // rfc4960 6.2.1 D iv
@@ -337,10 +396,13 @@ namespace SIPSorcery.Net
                     }
                 }
 
+                _remoteARwnd = sack.ARwnd;
                 _receiverWindow = CalculateReceiverWindow(sack.ARwnd);
-                _congestionWindow = CalculateCongestionWindow(_lastAckedDataChunkSize);
+                bool advanced = _gotFirstSACK && (isFirstSACK || _cumulativeAckTSN != cumulativeAckBefore);
+                _congestionWindow = CalculateCongestionWindow(_newlyAckedBytes, advanced);
 
                 // SACK's will normally allow more data to be sent.
+                Interlocked.Increment(ref _sacksToAnswer);
                 _senderMre.Set();
             }
         }
@@ -432,29 +494,39 @@ namespace SIPSorcery.Net
         /// remote peer.
         /// </summary>
         /// <param name="sackGapBlocks">The gap reports from the remote peer.</param>
-        /// <param name="maxTSNDistance">The maximum distance any valid TSN should be from the current
-        /// ACK'ed TSN. If this distance gets exceeded by a gap report then it's likely something has been
-        /// miscalculated.</param>
         /// <param name="didSackIncrementTSN">If true, processing of the SACK incremented the <see cref="_cumulativeAckTSN"/></param>
-        private void ProcessGapReports(List<SctpTsnGapBlock> sackGapBlocks, uint maxTSNDistance, bool didSackIncrementTSN)
+        private void ProcessGapReports(List<SctpTsnGapBlock> sackGapBlocks, bool didSackIncrementTSN)
         {
-            uint lastAckTSN = _cumulativeAckTSN;
+            // The blocks come from the peer: apart from each other, and nothing past the last chunk sent. The rest of the SACK is ignored from
+            // the first one that breaks that. Offsets are counted in an int, because a ushort never gets past a block that ends at 65535.
+            sackGapBlocks.Sort((a, b) => a.Start.CompareTo(b.Start));
+            uint sent = SctpDataReceiver.IsNewer(_cumulativeAckTSN, _highestSentTSN) ? unchecked(_highestSentTSN - _cumulativeAckTSN) : 0;
+            int validBlocks = 0;
+            for (int previousEnd = 0; validBlocks < sackGapBlocks.Count; validBlocks++)
+            {
+                var block = sackGapBlocks[validBlocks];
+                if (block.Start <= previousEnd || block.End < block.Start || block.End > sent)
+                {
+                    logger.LogWarning("SCTP SACK gap block {Start} to {End} after TSN {CumulativeAckTSN} is not valid, {Sent} chunks were sent, ignoring rest of SACK.", block.Start, block.End, _cumulativeAckTSN, sent);
+                    break;
+                }
+                previousEnd = block.End;
+            }
 
             // https://www.rfc-editor.org/rfc/rfc4960#section-7.2.4
             // For each incoming SACK, miss indications are incremented only for missing TSNs prior to the highest TSN newly acknowledged in the SACK.
-            uint highestTsnNewlyAcknowledged = lastAckTSN;
+            uint highestTsnNewlyAcknowledged = _cumulativeAckTSN;
 
-            unchecked {
-
+            unchecked
+            {
                 // Parse the gap report to identify missing chunks that have now been acknowledged in the gap report
-                foreach (var block in sackGapBlocks)
+                for (int i = 0; i < validBlocks; i++)
                 {
-                    for (ushort offset = block.Start; offset <= block.End; offset++)
+                    for (int offset = sackGapBlocks[i].Start; offset <= sackGapBlocks[i].End; offset++)
                     {
-                        uint goodTSN = _cumulativeAckTSN + offset;
+                        uint goodTSN = _cumulativeAckTSN + (uint)offset;
 
-                        _missingChunks.TryRemove(goodTSN, out _);
-                        if (_unconfirmedChunks.TryRemove(goodTSN, out _))
+                        if (RemoveAckedChunk(goodTSN))
                         {
                             logger.LogTrace("SCTP acknowledged data chunk receipt in gap report for TSN {goodTSN}", goodTSN);
                             highestTsnNewlyAcknowledged = goodTSN;
@@ -462,77 +534,74 @@ namespace SIPSorcery.Net
                     }
                 }
 
-                foreach (var gapBlock in sackGapBlocks)
+                uint missingTSN = _cumulativeAckTSN + 1;
+                for (int i = 0; i < validBlocks; i++)
                 {
-                    uint goodTSNStart = _cumulativeAckTSN + gapBlock.Start;
+                    uint goodTSNStart = _cumulativeAckTSN + sackGapBlocks[i].Start;
 
-                    if (SctpDataReceiver.GetDistance(lastAckTSN, goodTSNStart) > maxTSNDistance)
-                    {
-                        logger.LogWarning("SCTP SACK gap report had a start TSN of {goodTSNStart} too distant from last good TSN {lastAckTSN}, ignoring rest of SACK.", goodTSNStart, lastAckTSN);
-                        break;
-                    }
-                    else if (!SctpDataReceiver.IsNewer(lastAckTSN, goodTSNStart))
-                    {
-                        logger.LogWarning("SCTP SACK gap report had a start TSN of {goodTSNStart} behind last good TSN {lastAckTSN}, ignoring rest of SACK.", goodTSNStart, lastAckTSN);
-                        break;
-                    }
-                    else
-                    {
-                        uint missingTSN = lastAckTSN + 1;
+                    logger.LogTrace("SCTP SACK gap report start TSN {goodTSNStart} gap report end TSN {gapBlockEnd} first missing TSN {missingTSN}.", goodTSNStart, _cumulativeAckTSN + sackGapBlocks[i].End, missingTSN);
 
-                        logger.LogTrace("SCTP SACK gap report start TSN {goodTSNStart} gap report end TSN {gapBlockEnd} first missing TSN {missingTSN}.", goodTSNStart, _cumulativeAckTSN + gapBlock.End, missingTSN);
-
-                        while (missingTSN != goodTSNStart)
+                    for (; missingTSN != goodTSNStart; missingTSN++)
+                    {
+                        if (!_unconfirmedChunks.TryGetValue(missingTSN, out var chunk))
                         {
-                            if (!_missingChunks.TryGetValue(missingTSN, out int missCount))
+                            // What to do? Can't retransmit a chunk that's no longer available. 
+                            // Hope it's a transient error from a duplicate or out of order SACK.
+                            // TODO: Maybe keep count of how many time this occurs and send an ABORT if it
+                            // gets to a certain threshold.
+                            logger.LogWarning("SCTP SACK gap report reported missing TSN of {MissingTSN} but no matching unconfirmed chunk available.", missingTSN);
+                            continue;
+                        }
+
+                        if (!_missingChunks.TryGetValue(missingTSN, out int missCount))
+                        {
+                            logger.LogTrace("SCTP SACK gap adding retransmit entry for TSN {MissingTSN}.", missingTSN);
+                            _missingChunks.TryAdd(missingTSN, 1);
+                        }
+                        else if (
+                            // A chunk that went out again is reported missing until its second copy arrives, one round trip later. That is news
+                            // only when something sent AFTER that copy has arrived: RFC4960 7.2.4 (5), a chunk is not fast retransmitted
+                            // again for the same loss. Counting every SACK sent it up to once for each three packets of the flight.
+                            (chunk.SendCount == 1 || SctpDataReceiver.IsNewer(chunk.ResentAfterTSN, highestTsnNewlyAcknowledged)) && (
+                            // If an endpoint is in Fast Recovery and a SACK arrives that advances the Cumulative TSN Ack
+                            // Point, the miss indications are incremented for all TSNs reported missing in the SACK.
+                            (_inFastRecoveryMode && didSackIncrementTSN) ||
+                            //  For each incoming SACK, miss indications are incremented only
+                            //  for missing TSNs prior to the highest TSN newly acknowledged in the SACK.
+                            SctpDataReceiver.IsNewer(missingTSN, highestTsnNewlyAcknowledged)))
+                        {
+                            _missingChunks.TryUpdate(missingTSN, missCount + 1, missCount);
+
+                            // rfc 7.2.4: When the third consecutive miss indication is received for a TSN(s), the data sender shall do the following...
+                            if (missCount + 1 == RETRANSMIT_MISS_COUNT && !_inFastRecoveryMode) // RFC4960 7.2.4 (2)
                             {
-                                if (!_unconfirmedChunks.ContainsKey(missingTSN))
+                                _inFastRecoveryMode = true;
+                                // Everything sent so far belongs to this loss: the window is cut once for all of it.
+                                _fastRecoveryExitPoint = _highestSentTSN;
+
+                                logger.LogTrace("SCTP sender entering fast recovery mode due to missing TSN {MissingTSN}. Fast recovery exit point {FastRecoveryExitPoint}.", missingTSN, _fastRecoveryExitPoint);
+                                // RFC4960 7.2.3: half the window. One packet is for the timer, when nothing comes back any more.
+                                uint half = Math.Max(_congestionWindow / 2, 4u * _defaultMTU);
+                                if (IsQueueing)
                                 {
-                                    // What to do? Can't retransmit a chunk that's no longer available. 
-                                    // Hope it's a transient error from a duplicate or out of order SACK.
-                                    // TODO: Maybe keep count of how many time this occurs and send an ABORT if it
-                                    // gets to a certain threshold.
-                                    logger.LogWarning("SCTP SACK gap report reported missing TSN of {MissingTSN} but no matching unconfirmed chunk available.", missingTSN);
-                                    break;
+                                    // The line is full.
+                                    _windowBeforeLoss = 0;
+                                    _slowStartThreshold = half;
                                 }
                                 else
                                 {
-                                    logger.LogTrace("SCTP SACK gap adding retransmit entry for TSN {MissingTSN}.", missingTSN);
-                                    _missingChunks.TryAdd(missingTSN, 1);
+                                    // Nothing was waiting on the way, so the line was not full, the packet was damaged (radio). The window comes back
+                                    // quickly to a little less than it was. Measured beside a sender that always halves: each gets the same share.
+                                    _windowBeforeLoss = Math.Max(_congestionWindow, _windowBeforeLoss) / 10 * 9;
+                                    _slowStartThreshold = Math.Max(half, _windowBeforeLoss);
                                 }
+                                _congestionWindow = half;
+                                _partialBytesAcked = 0;
                             }
-                            else if (
-                                // If an endpoint is in Fast Recovery and a SACK arrives that advances the Cumulative TSN Ack
-                                // Point, the miss indications are incremented for all TSNs reported missing in the SACK.
-                                (_inFastRecoveryMode && didSackIncrementTSN) ||
-                                //  For each incoming SACK, miss indications are incremented only
-                                //  for missing TSNs prior to the highest TSN newly acknowledged in the SACK.
-                                SctpDataReceiver.IsNewer(missingTSN, highestTsnNewlyAcknowledged))
-                            {
-                                _missingChunks.TryUpdate(missingTSN, missCount + 1, missCount);
-
-                                // rfc 7.2.4: When the third consecutive miss indication is received for a TSN(s), the data sender shall do the following...
-                                if (missCount + 1 == 3)
-                                {
-                                    if (!_inFastRecoveryMode) // RFC4960 7.2.4 (2)
-                                    {
-                                        _inFastRecoveryMode = true;
-                                        // mark the highest outstanding TSN as the Fast Recovery exit point
-                                        _fastRecoveryExitPoint = _cumulativeAckTSN + sackGapBlocks.Last().End;
-
-                                        logger.LogTrace("SCTP sender entering fast recovery mode due to missing TSN {MissingTSN}. Fast recovery exit point {FastRecoveryExitPoint}.", missingTSN, _fastRecoveryExitPoint);
-                                        // RFC4960 7.2.3
-                                        _slowStartThreshold = (uint)Math.Max(_congestionWindow / 2, 4 * _defaultMTU);
-                                        _congestionWindow = _defaultMTU;
-                                    }
-                                }
-                            }
-
-                            missingTSN++;
                         }
                     }
 
-                    lastAckTSN = _cumulativeAckTSN + gapBlock.End;
+                    missingTSN = _cumulativeAckTSN + sackGapBlocks[i].End + 1;
                 }
             }
         }
@@ -549,8 +618,7 @@ namespace SIPSorcery.Net
             if (_cumulativeAckTSN == sackTSN)
             {
                 // This is normal for the first SACK received.
-                _unconfirmedChunks.TryRemove(_cumulativeAckTSN, out _);
-                _missingChunks.TryRemove(_cumulativeAckTSN, out _);
+                RemoveAckedChunk(_cumulativeAckTSN);
             }
             else
             {
@@ -558,13 +626,24 @@ namespace SIPSorcery.Net
                 {
                     for (uint offset = 0; offset <= SctpDataReceiver.GetDistance(_cumulativeAckTSN, sackTSN); offset++)
                     {
-                        uint ackd = _cumulativeAckTSN + offset;
-                        _unconfirmedChunks.TryRemove(ackd, out _);
-                        _missingChunks.TryRemove(ackd, out _);
+                        RemoveAckedChunk(_cumulativeAckTSN + offset);
                     }
                     _cumulativeAckTSN = sackTSN;
                 }
             }
+        }
+
+        /// <returns>True if the chunk was waiting for its acknowledgement.</returns>
+        private bool RemoveAckedChunk(uint tsn)
+        {
+            bool isNew = _unconfirmedChunks.TryRemove(tsn, out var chunk);
+            if (isNew)
+            {
+                Interlocked.Add(ref _unconfirmedBytes, -chunk.UserData.Length);
+                _newlyAckedBytes += (uint)chunk.UserData.Length;
+            }
+            _missingChunks.TryRemove(tsn, out _);
+            return isNew;
         }
 
         /// <summary>
@@ -589,96 +668,7 @@ namespace SIPSorcery.Net
                 // Wait() returns immediately on the next iteration.
                 _senderMre.Reset();
 
-                // DateTime.Now calls have been a tiny bit expensive in the past so get a small saving by only
-                // calling once per loop.
-                DateTime now = DateTime.Now;
-
-                CheckRetransmitTimer(now);
-
-                var bytesInFlight = GetBytesInFlight();
-
-                bool dequeued = false;
-                int burstSize = (_inRetransmitMode || _inFastRecoveryMode || _congestionWindow < bytesInFlight || _receiverWindow == 0) ? 1 : _maxBurst;
-                int chunksSent = 0;
-
-                //logger.LogTrace($"SCTP sender burst size {burstSize}, in retransmit mode {_inRetransmitMode}, cwnd {_congestionWindow}, arwnd {_receiverWindow}.");
-
-                // Chunks marked for retransmission, by the timer or by SACK gap reports, take priority. Lowest TSN first: the receiver
-                // can deliver nothing past it, and until it has the association's first TSN it sends no SACK at all.
-                if (_missingChunks.Count > 0)
-                {
-                    foreach (var missingTSN in _missingChunks.Where(x => x.Value >= RETRANSMIT_MISS_COUNT).Select(x => x.Key)
-                        .OrderBy(x => unchecked(x - _cumulativeAckTSN)))
-                    {
-                        if (!_unconfirmedChunks.TryGetValue(missingTSN, out var missingChunk))
-                        {
-                            // Acknowledged in the meantime.
-                            _missingChunks.TryRemove(missingTSN, out _);
-                            continue;
-                        }
-
-                        // RFC4960 7.2.4 (3): a fast retransmit does not wait for the congestion window, everything else does.
-                        if (bytesInFlight + missingChunk.UserData.Length > _congestionWindow && !(_inFastRecoveryMode && chunksSent == 0))
-                        {
-                            break;
-                        }
-
-                        missingChunk.LastSentAt = now;
-                        missingChunk.SendCount += 1;
-                        // On its way again, so back to counting misses. Before the send: its SACK may arrive during the call.
-                        _missingChunks[missingTSN] = 0;
-                        if (!_unconfirmedChunks.ContainsKey(missingTSN))
-                        {
-                            // Acknowledged between the two lines above: leave no entry behind, it would keep this loop awake.
-                            _missingChunks.TryRemove(missingTSN, out _);
-                            continue;
-                        }
-                        bytesInFlight += (uint)missingChunk.UserData.Length;
-
-                        logger.LogTrace("SCTP retransmitting data chunk for TSN {TSN}, data length {DataLength}, flags {ChunkFlags:X2}, send count {SendCount}.", missingChunk.TSN, missingChunk.UserData.Length, missingChunk.ChunkFlags, missingChunk.SendCount);
-
-                        _sendDataChunk(missingChunk);
-                        chunksSent++;
-
-                        if (chunksSent >= burstSize)
-                        {
-                            break;
-                        }
-                    }
-                }
-
-                // rfc4960 6.1: At any given time, the sender MUST NOT transmit new data to a given transport address
-                // if it has cwnd or more bytes of data outstanding to that transport address.
-
-                // Send any new data chunks that have not yet been sent.
-                if (chunksSent < burstSize && _sendQueue.Count > 0 && _congestionWindow > bytesInFlight)
-                {
-                    while (chunksSent < burstSize && _sendQueue.TryDequeue(out var dataChunk))
-                    {
-                        Interlocked.Add(ref _bufferedBytes, -(dataChunk.UserData?.Length ?? 0));
-                        dequeued = true;
-                        dataChunk.LastSentAt = DateTime.Now;
-                        dataChunk.SendCount = 1;
-
-                        logger.LogTrace("SCTP resending missing data chunk for TSN {TSN}, data length {UserDataLength}, flags {ChunkFlags:X2}, send count {SendCount}.", dataChunk.TSN, dataChunk.UserData.Length, dataChunk.ChunkFlags, dataChunk.SendCount);
-
-                        _unconfirmedChunks.TryAdd(dataChunk.TSN, dataChunk);
-                        _sendDataChunk(dataChunk);
-                        chunksSent++;
-                    }
-                }
-
-                if (dequeued)
-                {
-                    dequeued = false;
-                    try { OnBufferedAmountDecreased?.Invoke(); }
-                    catch (Exception ex) { logger.LogWarning(ex, "SCTP buffered amount handler threw."); }
-                }
-
-                int wait = GetSendWaitMilliseconds();
-                //logger.LogTrace($"SCTP sender wait period {wait}ms, arwnd {_receiverWindow}, cwnd {_congestionWindow} " +
-                //    $"outstanding bytes {_outstandingBytes}, send queue {_sendQueue.Count}, missing {_missingChunks.Count} "
-                //    + $"unconfirmed {_unconfirmedChunks.Count}.");
+                int wait = SendDue();
 
                 // Close sets the flag before the event, so an event that the Reset above wiped is not missed.
                 if (!_isClosed)
@@ -691,6 +681,120 @@ namespace SIPSorcery.Net
         }
 
         /// <summary>
+        /// One round of the send thread: the retransmission timer, then what may go out now.
+        /// </summary>
+        /// <returns>The milliseconds after which the next round is due if no SACK and no new data comes first.</returns>
+        internal int SendDue()
+        {
+            int sacks = Interlocked.Exchange(ref _sacksToAnswer, 0);
+
+            DateTime now = _clock();
+
+            CheckRetransmitTimer(now);
+
+            var bytesInFlight = GetBytesInFlight();
+
+            bool dequeued = false;
+            int burstSize = (_inRetransmitMode || _inFastRecoveryMode || _congestionWindow < bytesInFlight || _receiverWindow == 0) ? 1 : _maxBurst;
+            // One burst for each SACK. SACKs that come close together wake this thread once: with one burst for all of them the rest of
+            // the open window waited for the burst period, four packets each 50 ms.
+            burstSize *= Math.Max(1, sacks);
+            int chunksSent = 0;
+
+            //logger.LogTrace($"SCTP sender burst size {burstSize}, in retransmit mode {_inRetransmitMode}, cwnd {_congestionWindow}, arwnd {_receiverWindow}.");
+
+            // Chunks marked for retransmission, by the timer or by SACK gap reports, take priority. Lowest TSN first: the receiver
+            // can deliver nothing past it.
+            if (_missingChunks.Count > 0)
+            {
+                foreach (var missingTSN in _missingChunks.Where(x => x.Value >= RETRANSMIT_MISS_COUNT).Select(x => x.Key)
+                    .OrderBy(x => unchecked(x - _cumulativeAckTSN)))
+                {
+                    if (!_unconfirmedChunks.TryGetValue(missingTSN, out var missingChunk))
+                    {
+                        // Acknowledged in the meantime.
+                        _missingChunks.TryRemove(missingTSN, out _);
+                        continue;
+                    }
+
+                    // RFC4960 7.2.4 (3): a fast retransmit does not wait for the congestion window, everything else does.
+                    if (bytesInFlight + missingChunk.UserData.Length > _congestionWindow && !(_inFastRecoveryMode && chunksSent == 0))
+                    {
+                        break;
+                    }
+
+                    missingChunk.LastSentAt = now;
+                    missingChunk.ResentAfterTSN = _highestSentTSN;
+                    missingChunk.SendCount += 1;
+                    // On its way again, so back to counting misses. Before the send: its SACK may arrive during the call.
+                    _missingChunks[missingTSN] = 0;
+                    if (!_unconfirmedChunks.ContainsKey(missingTSN))
+                    {
+                        // Acknowledged between the two lines above: leave no entry behind, it would keep this loop awake.
+                        _missingChunks.TryRemove(missingTSN, out _);
+                        continue;
+                    }
+                    bytesInFlight += (uint)missingChunk.UserData.Length;
+
+                    logger.LogTrace("SCTP retransmitting data chunk for TSN {TSN}, data length {DataLength}, flags {ChunkFlags:X2}, send count {SendCount}.", missingChunk.TSN, missingChunk.UserData.Length, missingChunk.ChunkFlags, missingChunk.SendCount);
+
+                    _sendDataChunk(missingChunk);
+                    chunksSent++;
+
+                    if (chunksSent >= burstSize)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            // rfc4960 6.1: At any given time, the sender MUST NOT transmit new data to a given transport address
+            // if it has cwnd or more bytes of data outstanding to that transport address.
+
+            // Send any new data chunks that have not yet been sent.
+            if (chunksSent < burstSize && _sendQueue.Count > 0 && _congestionWindow > bytesInFlight)
+            {
+                uint outstanding = _outstandingBytes;
+                while (chunksSent < burstSize && _sendQueue.TryPeek(out var dataChunk))
+                {
+                    // RFC4960 6.1 A and B: what is outstanding fits in the peer's window, except for one chunk that asks whether it has
+                    // opened again, and new data goes out only while less than the congestion window is under way.
+                    if ((outstanding > 0 && outstanding + dataChunk.UserData.Length > _remoteARwnd) || bytesInFlight >= _congestionWindow)
+                    {
+                        break;
+                    }
+                    _sendQueue.TryDequeue(out _); // this thread is the only one that takes chunks
+                    outstanding += (uint)dataChunk.UserData.Length;
+                    bytesInFlight += (uint)dataChunk.UserData.Length;
+                    Interlocked.Add(ref _bufferedBytes, -(dataChunk.UserData?.Length ?? 0));
+                    dequeued = true;
+                    dataChunk.LastSentAt = _clock();
+                    dataChunk.SendCount = 1;
+
+                    logger.LogTrace("SCTP sending data chunk for TSN {TSN}, data length {UserDataLength}, flags {ChunkFlags:X2}, send count {SendCount}.", dataChunk.TSN, dataChunk.UserData.Length, dataChunk.ChunkFlags, dataChunk.SendCount);
+
+                    // The count first: the SACK may take the chunk off again before the next line.
+                    Interlocked.Add(ref _unconfirmedBytes, dataChunk.UserData.Length);
+                    _unconfirmedChunks.TryAdd(dataChunk.TSN, dataChunk);
+                    _highestSentTSN = dataChunk.TSN;
+                    _sendDataChunk(dataChunk);
+                    chunksSent++;
+                }
+            }
+
+            if (dequeued)
+            {
+                dequeued = false;
+                try { OnBufferedAmountDecreased?.Invoke(); }
+                catch (Exception ex) { logger.LogWarning(ex, "SCTP buffered amount handler threw."); }
+            }
+
+            _isWindowFull = _sendQueue.Count > 0 && bytesInFlight + _defaultMTU > _congestionWindow;
+
+            return GetSendWaitMilliseconds();
+        }
+
+        /// <summary>
         /// The retransmission timer (T3-rtx, RFC 4960 6.3.3). When it expires the timer backs off ONCE and everything outstanding is
         /// marked to be sent again as the congestion window allows. Each lost chunk used to have a timer of its own, and the back off
         /// was guarded by <see cref="_inRetransmitMode"/>, which every SACK clears: a flight of four lost chunks went out again after
@@ -700,9 +804,24 @@ namespace SIPSorcery.Net
         {
             double timeout = _hasRoundTripTime ? _rto : _rtoInitialMilliseconds;
 
-            // Chunks already marked are waiting for the congestion window, not for the timer.
-            if (!_unconfirmedChunks.Any(x => now.Subtract(x.Value.LastSentAt).TotalMilliseconds > timeout
-                && !(_missingChunks.TryGetValue(x.Key, out int misses) && misses >= RETRANSMIT_MISS_COUNT)))
+            // Nothing is older than the oldest chunk of the last look, so most of the time there is no need for another one.
+            if (now.Subtract(_oldestSentAt).TotalMilliseconds <= timeout)
+            {
+                return;
+            }
+
+            DateTime oldest = now;
+            foreach (var unconfirmed in _unconfirmedChunks)
+            {
+                // Chunks already marked are waiting for the congestion window, not for the timer. When they go out they are new again.
+                if (unconfirmed.Value.LastSentAt < oldest && !(_missingChunks.TryGetValue(unconfirmed.Key, out int misses) && misses >= RETRANSMIT_MISS_COUNT))
+                {
+                    oldest = unconfirmed.Value.LastSentAt;
+                }
+            }
+            _oldestSentAt = oldest;
+
+            if (now.Subtract(oldest).TotalMilliseconds <= timeout)
             {
                 return;
             }
@@ -716,6 +835,8 @@ namespace SIPSorcery.Net
             // RFC4960 7.2.3
             _slowStartThreshold = (uint)Math.Max(_congestionWindow / 2, 4 * _defaultMTU);
             _congestionWindow = _defaultMTU;
+            _windowBeforeLoss = 0;
+            _partialBytesAcked = 0;
 
             // For the destination address for which the timer expires, set RTO <- RTO * 2("back off the timer")
             // RFC4960 6.3.3 E2
@@ -747,7 +868,7 @@ namespace SIPSorcery.Net
                     return _rtoMinimumMilliseconds;
                 }
             }
-            else if (_unconfirmedChunks.Count > 0)
+            else if (!_unconfirmedChunks.IsEmpty)
             {
                 return (int)(_hasRoundTripTime ? _rto : _rtoInitialMilliseconds);
             }
@@ -771,14 +892,16 @@ namespace SIPSorcery.Net
                 return;
             }
 
-            var rttMilliseconds = (DateTime.Now - acknowledgedChunk.LastSentAt).TotalMilliseconds;
+            var rttMilliseconds = (_clock() - acknowledgedChunk.LastSentAt).TotalMilliseconds;
+            _lastRoundTripTime = rttMilliseconds;
+            _minRoundTripTime = Math.Min(_minRoundTripTime, rttMilliseconds);
 
             if (!_hasRoundTripTime)
             {
                 // rfc 4960 6.3.1 C2
                 _smoothedRoundTripTime = rttMilliseconds;
                 _roundTripTimeVariation = rttMilliseconds / 2;
-                _rto = _smoothedRoundTripTime + 4 * _roundTripTimeVariation;
+                _rto = _smoothedRoundTripTime + Math.Max(4 * _roundTripTimeVariation, RTO_MIN_VARIANCE_MILLISECONDS);
                 _hasRoundTripTime = true;
             }
             else
@@ -786,7 +909,7 @@ namespace SIPSorcery.Net
                 // rfc 4960 6.3.1 C3
                 _roundTripTimeVariation = (1 - _rtoBeta) * _roundTripTimeVariation + _rtoBeta * Math.Abs(_smoothedRoundTripTime - rttMilliseconds);
                 _smoothedRoundTripTime = (1 - _rtoAlpha) * _smoothedRoundTripTime + _rtoAlpha * rttMilliseconds;
-                _rto = _smoothedRoundTripTime + 4 * _roundTripTimeVariation;
+                _rto = _smoothedRoundTripTime + Math.Max(4 * _roundTripTimeVariation, RTO_MIN_VARIANCE_MILLISECONDS);
             }
 
             // rfc 4960 6.3.1 C6-7
@@ -810,47 +933,37 @@ namespace SIPSorcery.Net
         }
 
         /// <summary>
-        /// Calculates an updated value for the congestion window.
+        /// Calculates an updated value for the congestion window, once for each SACK.
         /// </summary>
-        /// <param name="lastAckDataChunkSize">The size of last ACK'ed DATA chunk.</param>
+        /// <param name="newlyAcked">The user data bytes the SACK acknowledged for the first time.</param>
+        /// <param name="advanced">Whether the SACK moved the cumulative TSN ack point.</param>
         /// <returns>A congestion window value.</returns>
-        private uint CalculateCongestionWindow(int lastAckDataChunkSize)
+        private uint CalculateCongestionWindow(uint newlyAcked, bool advanced)
         {
-            if (_congestionWindow < _slowStartThreshold)
+            // RFC4960 7.2.1 and 7.2.4: no growth until the loss is repaired.
+            if (_inFastRecoveryMode || !advanced)
             {
-                // In Slow-Start mode, see RFC4960 7.2.1.
-
-                if (_congestionWindow < _outstandingBytes)
-                {
-                    // When cwnd is less than or equal to ssthresh, an SCTP endpoint MUST
-                    // use the slow - start algorithm to increase cwnd only if the current
-                    // congestion window is being fully utilized.
-                    uint increasedCwnd = (uint)(_congestionWindow + Math.Min(lastAckDataChunkSize, _defaultMTU));
-
-                    logger.LogTrace("SCTP sender congestion window in slow-start increased from {OldCwnd} to {NewCwnd}.", _congestionWindow, increasedCwnd);
-
-                    return increasedCwnd;
-                }
-                else
-                {
-                    return _congestionWindow;
-                }
+                return _congestionWindow;
             }
-            else
+
+            // Only a window that is in full use grows. As the send thread found it: during a group of SACKs that come together there is
+            // always room, because it has not sent anything in answer yet.
+            bool isFull = _isWindowFull;
+
+            if (_congestionWindow <= _slowStartThreshold)
             {
-                // In Congestion Avoidance mode, see RFC4960 7.2.2.
-
-                if (_congestionWindow < _outstandingBytes)
-                {
-                    logger.LogTrace("SCTP sender congestion window in congestion avoidance increased from {OldCwnd} to {NewCwnd}.", _congestionWindow, _congestionWindow + _defaultMTU);
-
-                    return _congestionWindow + _defaultMTU;
-                }
-                else
-                {
-                    return _congestionWindow;
-                }
+                // Slow start, RFC4960 7.2.1: by what was acknowledged, one MTU at most, so it doubles in a round trip.
+                return isFull ? _congestionWindow + Math.Min(newlyAcked, _defaultMTU) : _congestionWindow;
             }
+
+            // Congestion avoidance, RFC4960 7.2.2: one MTU for each window acknowledged, so one in a round trip.
+            _partialBytesAcked += newlyAcked;
+            if (_partialBytesAcked < _congestionWindow)
+            {
+                return _congestionWindow;
+            }
+            _partialBytesAcked = isFull ? _partialBytesAcked - _congestionWindow : 0;
+            return isFull ? _congestionWindow + _defaultMTU : _congestionWindow;
         }
     }
 }

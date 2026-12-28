@@ -6,6 +6,31 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
+## [10.0.24] - SpawnDev fork (unreleased)
+
+The SCTP sender (data channels). The numbers are from a simulated line, the same for every version (`SctpLinkUnitTest`).
+
+### Fixed
+- **Most of the window stayed unused when SACKs came close together**, as they do on a LAN and over Wi-Fi. The sender sent one burst of four packets
+  for the whole group and then waited up to 50 ms. Now one burst for each SACK. 6 MB: LAN 0.7 s -> 0.05 s; 50 ms round trip with Wi-Fi
+  that delivers every 5 ms, 69 s -> 1.5 s. Raising `MaxBurst` is no longer needed for that.
+- **One lost packet was sent up to once for every three packets of the window.** While its second copy was on the way each further SACK still
+  counted as a new sign of loss (RFC 4960 7.2.4). In front of a full 10 Mbit/s line a third of what arrived was there already; now nothing.
+- **A lost packet cut the window to a single packet**, as if nothing came back any more. It is halved now (RFC 4960 7.2.3), once for all losses of
+  one window. If no packets were waiting on the way, the line was not full and the packet was damaged, so the window returns quickly to a
+  little less than it was. Beside a sender that always halves, each still gets the same share.
+- The window grew by a packet for each SACK for ever, and kept the queue in front of a slow line full. It grows as in RFC 4960 7.2.1 and 7.2.2.
+- **When the very first packet of an association was lost, both sides waited.** The receiver sent no SACK until it had it; it now acknowledges the
+  TSN before it (RFC 9260 3.3.4), and the sender understands that from browsers too. The timers are those of the browsers: 500 ms until there is
+  a round trip time (was 3 s), then at least 400 ms (was 1 s). Five packets over a line that loses 3 %, the worst of 200 runs: 33 s -> 1.7 s.
+- The receive window of the peer is respected for every packet, not only when it is closed.
+- Gap blocks of a SACK are checked before they are used.
+- The retransmission timer uses UTC. A change to or from daylight saving time moved it by an hour.
+
+### Changed
+- The first window is 10 packets, as in browsers (was 4,380 bytes). `SctpDataSender.CONGESTION_WINDOW_FACTOR`, `RTO_INITIAL_SECONDS` and
+  `RTO_MIN_SECONDS` are replaced by `INITIAL_WINDOW_PACKETS`, `RTO_INITIAL_MILLISECONDS` and `RTO_MIN_MILLISECONDS`.
+
 ## [10.0.23] - SpawnDev fork (2026-12-27)
 
 ### Fixed

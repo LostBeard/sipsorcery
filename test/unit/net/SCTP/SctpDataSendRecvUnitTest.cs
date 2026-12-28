@@ -301,11 +301,13 @@ namespace SIPSorcery.Net.UnitTests
         /// Tests that a buffer with length of the default maximum data channel size gets
         /// processed correctly when sends are randomly discarded.
         /// </summary>
-        [Fact(Skip = "Frequently fails to start the sending thread.")]
+        [Fact]
         public async Task MaxBufferSendWithRandomDrops()
         {
-            SctpDataReceiver receiver = new SctpDataReceiver(1000, 1400, 0);
-            SctpDataSender sender = new SctpDataSender("dummy", null, 1400, 0, 1000);
+            // The receive window was 1000 bytes, less than one packet: one packet at a time, and the timer for each one that was dropped.
+            uint arwnd = SctpAssociation.DEFAULT_ADVERTISED_RECEIVE_WINDOW;
+            SctpDataReceiver receiver = new SctpDataReceiver(arwnd, 1400, 0);
+            SctpDataSender sender = new SctpDataSender("dummy", null, 1400, 0, arwnd);
             sender._burstPeriodMilliseconds = 1;
             sender._rtoInitialMilliseconds = 1;
             sender._rtoMinimumMilliseconds = 1;

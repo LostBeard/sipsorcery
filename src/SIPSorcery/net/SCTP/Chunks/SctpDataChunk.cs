@@ -87,6 +87,9 @@ namespace SIPSorcery.Net
         internal DateTime LastSentAt;
         internal int SendCount;
 
+        /// <summary>The highest TSN that had been sent when this chunk was last sent again. See <see cref="SctpDataSender"/>.</summary>
+        internal uint ResentAfterTSN;
+
         private SctpDataChunk()
             : base(SctpChunkType.DATA)
         { }

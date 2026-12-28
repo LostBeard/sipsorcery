@@ -438,7 +438,6 @@ namespace SIPSorcery.Net
         /// request a retransmit of any missing DATA chunks.</returns>
         public SctpSackChunk GetSackChunk()
         {
-            // Can't create a SACK until the initial DATA chunk has been received.
             if (_inOrderReceiveCount > 0)
             {
                 SctpSackChunk sack = new SctpSackChunk(_lastInOrderTSN, _receiveWindow);
@@ -447,6 +446,12 @@ namespace SIPSorcery.Net
                 sack.DuplicateTSN = _duplicateTSN.Keys.Take(MAXIMUM_GAP_BLOCKS - sack.GapAckBlocks.Count).ToList();
                 _duplicateTSN.Clear();
                 return sack;
+            }
+            else if (_forwardTSN.Count > 0)
+            {
+                // The first chunk is missing and later ones have arrived: the SACK acknowledges the TSN before the first and reports the
+                // rest as gaps (RFC 9260 3.3.4). Without it the sender heard nothing at all until its timer expired.
+                return new SctpSackChunk(unchecked(_initialTSN - 1), _receiveWindow) { GapAckBlocks = GetForwardTSNGaps() };
             }
             else
             {
@@ -464,43 +469,47 @@ namespace SIPSorcery.Net
         {
             List<SctpTsnGapBlock> gaps = new List<SctpTsnGapBlock>();
 
-            // Can't create gap reports until the initial DATA chunk has been received.
-            if (_inOrderReceiveCount > 0)
+            // Until the first DATA chunk of the association is there the offsets count from the TSN before it.
+            uint tsnAck = _inOrderReceiveCount > 0 ? _lastInOrderTSN : unchecked(_initialTSN - 1);
+
+            if (_forwardTSN.Count > 0)
             {
-                uint tsnAck = _lastInOrderTSN;
+                ushort? start = null;
+                uint prev = 0;
 
-                if (_forwardTSN.Count > 0)
+                // The keys are in numeric order. That is the order of the chunks except where the TSN wraps to zero.
+                IEnumerable<uint> tsns = _forwardTSN.Keys;
+                if (_forwardTSN.Keys.First() < tsnAck)
                 {
-                    ushort? start = null;
-                    uint prev = 0;
+                    tsns = tsns.OrderBy(x => unchecked(x - tsnAck));
+                }
 
-                    foreach (var tsn in _forwardTSN.Keys)
+                foreach (var tsn in tsns)
+                {
+                    if (gaps.Count == MAXIMUM_GAP_BLOCKS - 1 && tsn != prev + 1)
                     {
-                        if (gaps.Count == MAXIMUM_GAP_BLOCKS - 1 && tsn != prev + 1)
-                        {
-                            break;
-                        }
-
-                        if (start == null)
-                        {
-                            start = (ushort)(tsn - tsnAck);
-                            prev = tsn;
-                        }
-                        else if (tsn != prev + 1)
-                        {
-                            ushort end = (ushort)(prev - tsnAck);
-                            gaps.Add(new SctpTsnGapBlock { Start = start.Value, End = end });
-                            start = (ushort)(tsn - tsnAck);
-                            prev = tsn;
-                        }
-                        else
-                        {
-                            prev++;
-                        }
+                        break;
                     }
 
-                    gaps.Add(new SctpTsnGapBlock { Start = start.Value, End = (ushort)(prev - tsnAck) });
+                    if (start == null)
+                    {
+                        start = (ushort)(tsn - tsnAck);
+                        prev = tsn;
+                    }
+                    else if (tsn != prev + 1)
+                    {
+                        ushort end = (ushort)(prev - tsnAck);
+                        gaps.Add(new SctpTsnGapBlock { Start = start.Value, End = end });
+                        start = (ushort)(tsn - tsnAck);
+                        prev = tsn;
+                    }
+                    else
+                    {
+                        prev++;
+                    }
                 }
+
+                gaps.Add(new SctpTsnGapBlock { Start = start.Value, End = (ushort)(prev - tsnAck) });
             }
 
             return gaps;
