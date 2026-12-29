@@ -122,7 +122,25 @@ namespace SIPSorcery.Net
         public const string SDP_MID = "0";
         public const int SDP_MLINE_INDEX = 0;
 
+        // One for the process, and only when a candidate comes with a host name: making one asks the system for all network adapters, which took seconds for
+        // each connection on a busy PC.
         private static DnsClient.LookupClient _dnsLookupClient;
+        private static List<DnsClient.NameServer> _dnsLookupServers;
+        private static readonly object _dnsLookupLock = new object();
+
+        private static DnsClient.LookupClient GetDnsLookupClient()
+        {
+            lock (_dnsLookupLock)
+            {
+                var servers = DefaultNameServers;
+                if (_dnsLookupClient == null || !ReferenceEquals(servers, _dnsLookupServers))
+                {
+                    _dnsLookupClient = servers != null ? new DnsClient.LookupClient(servers.ToArray()) : new DnsClient.LookupClient();
+                    _dnsLookupServers = servers;
+                }
+                return _dnsLookupClient;
+            }
+        }
 
         public static List<DnsClient.NameServer> DefaultNameServers { get; set; }
 
@@ -693,15 +711,6 @@ namespace SIPSorcery.Net
             if (_iceServers != null && _iceServers.Count > 0)
             {
                 _iceServerResolver.InitialiseIceServers(_iceServers, _policy);
-            }
-
-            if (DefaultNameServers != null)
-            {
-                _dnsLookupClient = new DnsClient.LookupClient(DefaultNameServers.ToArray());
-            }
-            else
-            {
-                _dnsLookupClient = new DnsClient.LookupClient();
             }
         }
 
@@ -1309,7 +1318,7 @@ namespace SIPSorcery.Net
                     else
                     {
                         // The candidate string can be a hostname or an IP address.
-                        var lookupResult = await _dnsLookupClient.QueryAsync(remoteCandidate.address, DnsClient.QueryType.A).ConfigureAwait(false);
+                        var lookupResult = await GetDnsLookupClient().QueryAsync(remoteCandidate.address, DnsClient.QueryType.A).ConfigureAwait(false);
 
                         if (lookupResult.Answers.Count > 0)
                         {

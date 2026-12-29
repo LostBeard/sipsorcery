@@ -6,6 +6,17 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
+## [10.0.26] - SpawnDev fork (not released)
+
+### Fixed
+- **STUN / TURN server: clients were told the server's own address** when it stands behind a router with them or shares their network, instead of the public one (`TurnServer.ClientAddress`).
+- **TURN server: TCP connections of clients that had vanished stayed open for hours**, one that failed while it was accepted ended TURN over TCP for everybody, and `Stop` left them open
+  (`TurnServerConfig.TcpIdleTimeoutSeconds`).
+- **A socket that Windows refuses for a moment (10055) is asked for again** (`NetServices.CreateBoundSocket`).
+- **Making a connection held threads of the shared pool.** Gathering and the DTLS handshake have threads of their own (`RTCPeerConnection.IceGatheringStarted` to wait without blocking).
+  The network adapters are read once for connections made at the same time, not two or three times for each, and the DNS client is made when there is a name to look up, once for the
+  process. On a laptop with two cores under load, four devices needed 93 s for what they do in 40 now.
+
 ## [10.0.25] - SpawnDev fork (2026-12-28)
 
 ### Security

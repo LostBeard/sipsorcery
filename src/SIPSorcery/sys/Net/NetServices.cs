@@ -23,6 +23,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Microsoft.Extensions.Logging;
 
 namespace SIPSorcery.Sys
@@ -115,6 +116,7 @@ namespace SIPSorcery.Sys
                 {
                     // Clear cached addresses if the state of the local network interfaces change.
                     m_localAddressTable.Clear();
+                    Volatile.Write(ref _adapters, null);
                     _localIPAddresses = null;
                     _internetDefaultAddress = null;
                     _internetDefaultIPv6Address = null;
@@ -743,25 +745,27 @@ namespace SIPSorcery.Sys
             IPAddress localAddress = GetLocalAddressForRemote(destination ?? IPAddress.Parse(INTERNET_IPADDRESS));
             List<IPAddress> localAddresses = new List<IPAddress>();
 
-            NetworkInterface[] adapters = NetworkInterface.GetAllNetworkInterfaces();
-            foreach (NetworkInterface n in adapters)
+            foreach (bool again in new[] { false, true })
             {
-                // AC 5 Jun 2020: Network interface status is reported as Unknown on WSL.
-                if (n.OperationalStatus == OperationalStatus.Up || n.OperationalStatus == OperationalStatus.Unknown)
+                foreach (var (_, addresses) in GetActiveAdapters(again))
                 {
-                    IPInterfaceProperties ipProps = n.GetIPProperties();
-
                     if (includeAllInterfaces)
                     {
-                        localAddresses.AddRange(ipProps.UnicastAddresses.Select(x => x.Address));
+                        localAddresses.AddRange(addresses);
                     }
-                    else if (localAddress == null || ipProps.UnicastAddresses.Any(x => x.Address.Equals(localAddress)))
+                    else if (localAddress == null || addresses.Contains(localAddress))
                     {
                         // Use this interface if it has the local IP address for the destination.
                         // If the local address couldn't be determined use the first available interface.
-                        localAddresses.AddRange(ipProps.UnicastAddresses.Select(x => x.Address));
+                        localAddresses.AddRange(addresses);
                         break;
                     }
+                }
+
+                // An address that no adapter has: the network has just changed, and the list is from before that.
+                if (localAddresses.Count > 0)
+                {
+                    break;
                 }
             }
             return localAddresses;
@@ -834,10 +838,61 @@ namespace SIPSorcery.Sys
         /// </summary>
         public static bool HasActiveIPv6Address()
         {
-            return NetworkInterface.GetAllNetworkInterfaces()
-                .Where(ni => ni.OperationalStatus == OperationalStatus.Up)
-                .SelectMany(ni => ni.GetIPProperties().UnicastAddresses)
-                .Any(addr => addr.Address.AddressFamily == AddressFamily.InterNetworkV6);
+            return GetActiveAdapters()
+                .Where(a => a.Status == OperationalStatus.Up)
+                .SelectMany(a => a.Addresses)
+                .Any(addr => addr.AddressFamily == AddressFamily.InterNetworkV6);
+        }
+
+        // Every ICE channel needs the adapters, some of them twice, and asking the system for them takes long on a busy PC, one caller after the other: of
+        // several connections made at once each one held a thread for seconds (2026-12-29). Callers at the same moment share one answer, which counts for a
+        // few seconds, or until the system reports a change.
+        private const int ADAPTERS_CACHE_LIFETIME_SECONDS = 5;
+        private static Lazy<(DateTime At, (OperationalStatus Status, IPAddress[] Addresses)[] Adapters)> _adapters;
+        internal static int AdapterReads; // tests
+
+        private static (OperationalStatus Status, IPAddress[] Addresses)[] GetActiveAdapters(bool again = false)
+        {
+            var known = Volatile.Read(ref _adapters);
+            if (known == null || again || (known.IsValueCreated && Math.Abs((DateTime.UtcNow - known.Value.At).TotalSeconds) > ADAPTERS_CACHE_LIFETIME_SECONDS))
+            {
+                var fresh = new Lazy<(DateTime, (OperationalStatus, IPAddress[])[])>(ReadActiveAdapters, LazyThreadSafetyMode.ExecutionAndPublication);
+                var current = Interlocked.CompareExchange(ref _adapters, fresh, known);
+                known = current == known || current == null ? fresh : current; // somebody else was first: theirs is as new
+            }
+
+            try
+            {
+                return known.Value.Adapters;
+            }
+            catch
+            {
+                Interlocked.CompareExchange(ref _adapters, null, known); // it would keep the exception
+                throw;
+            }
+        }
+
+        private static (DateTime, (OperationalStatus, IPAddress[])[]) ReadActiveAdapters()
+        {
+            Interlocked.Increment(ref AdapterReads);
+            var at = DateTime.UtcNow;
+            var active = new List<(OperationalStatus, IPAddress[])>();
+            foreach (NetworkInterface n in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                // AC 5 Jun 2020: Network interface status is reported as Unknown on WSL.
+                if (n.OperationalStatus == OperationalStatus.Up || n.OperationalStatus == OperationalStatus.Unknown)
+                {
+                    try
+                    {
+                        active.Add((n.OperationalStatus, n.GetIPProperties().UnicastAddresses.Select(x => x.Address).ToArray()));
+                    }
+                    catch (NetworkInformationException)
+                    {
+                        // The adapter has just gone.
+                    }
+                }
+            }
+            return (at, active.ToArray());
         }
     }
 }
