@@ -15,7 +15,7 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 - **A socket that Windows refuses for a moment (10055) is asked for again** (`NetServices.CreateBoundSocket`).
 - **Making a connection held threads of the shared pool.** Gathering and the DTLS handshake have threads of their own (`RTCPeerConnection.IceGatheringStarted` to wait without blocking).
   The network adapters are read once for connections made at the same time, not two or three times for each, and the DNS client is made when there is a name to look up, once for the
-  process. On a laptop with two cores under load, four devices needed 93 s for what they do in 40 now.
+  process. On a laptop with two cores under load, a test with four devices went from 93 s to between 16 and 22 s (a small part of that is a fix in the app itself).
 
 ## [10.0.25] - SpawnDev fork (2026-12-28)
 
