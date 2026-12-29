@@ -137,6 +137,12 @@ namespace SIPSorcery.Net
         /// Default 0 means "no range configured".
         /// </summary>
         public int RelayPortRangeEnd { get; set; } = 0;
+
+        /// <summary>
+        /// A TCP control connection without an allocation (never made, deleted or expired) is closed when no complete message came
+        /// over it for this many seconds. Default 60. Without a limit, clients that vanished without closing kept theirs for hours.
+        /// </summary>
+        public int TcpIdleTimeoutSeconds { get; set; } = 60;
     }
 
     /// <summary>
@@ -269,6 +275,14 @@ namespace SIPSorcery.Net
             new System.Runtime.CompilerServices.ConditionalWeakTable<NetworkStream, SemaphoreSlim>();
 
         private TcpListener _tcpListener;
+
+        // The open TCP control connections, for the idle timeout and for Stop.
+        private readonly ConcurrentDictionary<TcpClient, TcpControl> _tcpControls = new ConcurrentDictionary<TcpClient, TcpControl>();
+        private sealed class TcpControl
+        {
+            public DateTime LastMessage = DateTime.UtcNow;
+            public volatile TurnAllocation Allocation;
+        }
         private UdpClient _udpSocket;
         private Timer _cleanupTimer;
         private volatile bool _running;
@@ -332,9 +346,8 @@ namespace SIPSorcery.Net
                     _config.ListenAddress, _config.Port);
             }
 
-            _cleanupTimer = new Timer(CleanExpiredAllocations, null,
-                TimeSpan.FromSeconds(CLEANUP_INTERVAL_SECONDS),
-                TimeSpan.FromSeconds(CLEANUP_INTERVAL_SECONDS));
+            var cleanupInterval = TimeSpan.FromSeconds(Math.Max(1, Math.Min(CLEANUP_INTERVAL_SECONDS, _config.TcpIdleTimeoutSeconds)));
+            _cleanupTimer = new Timer(CleanExpiredAllocations, null, cleanupInterval, cleanupInterval);
 
             logger.LogInformation("TURN server started on {Address}:{Port} (TCP={Tcp}, UDP={Udp}).",
                 _config.ListenAddress, _config.Port, _config.EnableTcp, _config.EnableUdp);
@@ -357,6 +370,10 @@ namespace SIPSorcery.Net
 
             try { _tcpListener?.Stop(); } catch { }
             try { _udpSocket?.Dispose(); } catch { }
+            foreach (var control in _tcpControls.Keys)
+            {
+                try { control.Dispose(); } catch { }
+            }
 
             foreach (var kvp in _allocations)
             {
@@ -376,6 +393,7 @@ namespace SIPSorcery.Net
 
         private async Task AcceptTcpClientsAsync()
         {
+            var failures = 0;
             try
             {
                 while (_running)
@@ -384,8 +402,16 @@ namespace SIPSorcery.Net
                     try
                     {
                         client = await _tcpListener.AcceptTcpClientAsync().ConfigureAwait(false);
+                        failures = 0;
                     }
                     catch (ObjectDisposedException) { break; }
+                    catch (SocketException ex) when (_running)
+                    {
+                        // One client's connection (it gave up before it was accepted), or no more file handles for now: the others go on.
+                        if (failures++ == 0) logger.LogWarning("TURN TCP accept failed ({Error}), going on.", ex.SocketErrorCode);
+                        if (failures > 1) await Task.Delay(Math.Min(1000, 10 << Math.Min(failures, 7))).ConfigureAwait(false);
+                        continue;
+                    }
                     catch (SocketException) { break; }
 
                     logger.LogDebug("TURN TCP client connected from {Remote}.", client.Client.RemoteEndPoint);
@@ -401,18 +427,25 @@ namespace SIPSorcery.Net
 
         private async Task HandleTcpClientAsync(TcpClient tcpClient)
         {
-            var clientId = tcpClient.Client.RemoteEndPoint?.ToString() ?? "unknown";
-            var stream = tcpClient.GetStream();
+            var clientId = "unknown";
             TurnAllocation allocation = null;
+            var control = new TcpControl();
+            _tcpControls[tcpClient] = control;
 
             try
             {
+                var clientEndPoint = tcpClient.Client.RemoteEndPoint as IPEndPoint;
+                clientId = clientEndPoint?.ToString() ?? clientId;
+                var stream = tcpClient.GetStream();
                 while (_running && tcpClient.Connected)
                 {
                     // TCP framing: read first 4 bytes to determine STUN message vs ChannelData.
                     var header = new byte[4];
                     if (!await ReadExactAsync(stream, header, 0, 4).ConfigureAwait(false))
                         break;
+
+                    // Expired or removed meanwhile: this client may allocate again.
+                    if (allocation != null && !IsLive(allocation)) control.Allocation = allocation = null;
 
                     if ((header[0] & 0xC0) == 0x40)
                     {
@@ -433,6 +466,7 @@ namespace SIPSorcery.Net
                         }
 
                         HandleChannelData(allocation, channelNumber, data);
+                        control.LastMessage = DateTime.UtcNow;
                     }
                     else
                     {
@@ -455,12 +489,15 @@ namespace SIPSorcery.Net
                         ProcessMessage(stunMsg, fullMsg, clientId,
                             (responseBytes) => SendTcpResponseAsync(stream, responseBytes),
                             ref allocation,
-                            stream, null, null);
+                            stream, null, null, clientEndPoint);
+                        control.Allocation = allocation;
+                        control.LastMessage = DateTime.UtcNow;
                     }
                 }
             }
             catch (OperationCanceledException) { }
             catch (System.IO.IOException) { }
+            catch (ObjectDisposedException) { }
             catch (Exception ex)
             {
                 logger.LogError(ex, "TURN TCP client handler error for {Client}. {ErrorMessage}", clientId, ex.Message);
@@ -473,9 +510,13 @@ namespace SIPSorcery.Net
                     allocation.Dispose();
                     logger.LogDebug("Cleaned up TCP allocation for {Client}.", clientId);
                 }
+                _tcpControls.TryRemove(tcpClient, out _);
                 tcpClient.Dispose();
             }
         }
+
+        private bool IsLive(TurnAllocation allocation) =>
+            _allocations.TryGetValue(allocation.Id, out var current) && ReferenceEquals(current, allocation);
 
         private static async Task SendTcpResponseAsync(NetworkStream stream, byte[] data)
         {
@@ -575,7 +616,7 @@ namespace SIPSorcery.Net
             ProcessMessage(stunMsg, data, clientId,
                 (responseBytes) => SendUdpResponseAsync(remoteEndPoint, responseBytes),
                 ref udpAllocation,
-                null, remoteEndPoint, _udpSocket);
+                null, remoteEndPoint, _udpSocket, remoteEndPoint);
 
             // Update the dictionary if a new allocation was created
             if (udpAllocation != null && !_allocations.ContainsKey(clientId))
@@ -608,7 +649,8 @@ namespace SIPSorcery.Net
             ref TurnAllocation allocation,
             NetworkStream tcpStream,
             IPEndPoint udpClientEndPoint,
-            UdpClient udpControlSocket)
+            UdpClient udpControlSocket,
+            IPEndPoint clientEndPoint)
         {
             var msgType = msg.Header.MessageType;
             logger.LogDebug("TURN {Type} from {Client}.", msgType, clientId);
@@ -626,7 +668,7 @@ namespace SIPSorcery.Net
                 case STUNMessageTypesEnum.BindingRequest:
                     {
                         // Binding requests are unauthenticated per RFC 5389.
-                        var response = HandleBindingRequest(msg);
+                        var response = HandleBindingRequest(msg, clientEndPoint);
                         var bytes = response.ToByteBuffer(null, false);
                         _ = sendResponse(bytes);
                     }
@@ -635,7 +677,7 @@ namespace SIPSorcery.Net
                 case STUNMessageTypesEnum.Allocate:
                     {
                         var (response, needsAuth) = HandleAllocate(msg, rawBytes, clientId, hmacKey,
-                            tcpStream, udpClientEndPoint, udpControlSocket,
+                            tcpStream, udpClientEndPoint, udpControlSocket, clientEndPoint,
                             ref allocation);
                         // Sign outbound with the same key we validated inbound against.
                         // When needsAuth is false (initial 401 challenge or 400 error)
@@ -783,11 +825,40 @@ namespace SIPSorcery.Net
 
         private readonly Random _rng = new Random();
 
-        private STUNMessage HandleBindingRequest(STUNMessage request)
+        // The address the client's message came from: what a binding request asks for, and what lets two clients behind different routers
+        // connect without the relay. Until 10.0.25 it was the server's own address.
+        private STUNXORAddressAttribute MappedAddress(IPEndPoint client, byte[] transactionId)
+        {
+            var own = ClientAddress(client, _relayAddress);
+            return new STUNXORAddressAttribute(STUNAttributeTypesEnum.XORMappedAddress, own.Port, own.Address, transactionId);
+        }
+
+        /// <summary>
+        /// The address to tell a client: the one its message came from. A client in the server's own network that uses the server's public
+        /// name arrives with a private address, often the router's, which is no use to anybody outside. It shares the server's public
+        /// address, and most routers keep the port, so it is told the relay's address (when that is public) with the port that was seen.
+        /// </summary>
+        public static IPEndPoint ClientAddress(IPEndPoint client, IPAddress relayAddress)
+        {
+            var address = client.Address.IsIPv4MappedToIPv6 ? client.Address.MapToIPv4() : client.Address;
+            var relayIsPublic = relayAddress.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(relayAddress)
+                && !relayAddress.Equals(IPAddress.Any) && !IsPrivateIPv4(relayAddress);
+            return new IPEndPoint(relayIsPublic && IsPrivateIPv4(address) ? relayAddress : address, client.Port);
+        }
+
+        // RFC 1918, and 169.254/16 (link-local).
+        private static bool IsPrivateIPv4(IPAddress address)
+        {
+            if (address.AddressFamily != AddressFamily.InterNetwork) return false;
+            var b = address.GetAddressBytes();
+            return b[0] == 10 || (b[0] == 172 && (b[1] & 0xF0) == 16) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254);
+        }
+
+        private STUNMessage HandleBindingRequest(STUNMessage request, IPEndPoint clientEndPoint)
         {
             var response = new STUNMessage(STUNMessageTypesEnum.BindingSuccessResponse);
             response.Header.TransactionId = request.Header.TransactionId;
-            response.AddXORMappedAddressAttribute(_relayAddress, _config.Port);
+            response.Attributes.Add(MappedAddress(clientEndPoint, request.Header.TransactionId));
             return response;
         }
 
@@ -849,6 +920,7 @@ namespace SIPSorcery.Net
             NetworkStream tcpStream,
             IPEndPoint udpClientEndPoint,
             UdpClient udpControlSocket,
+            IPEndPoint clientEndPoint,
             ref TurnAllocation allocation)
         {
 #nullable restore
@@ -945,11 +1017,7 @@ namespace SIPSorcery.Net
                 request.Header.TransactionId));
 
             // XOR-MAPPED-ADDRESS
-            response.Attributes.Add(new STUNXORAddressAttribute(
-                STUNAttributeTypesEnum.XORMappedAddress,
-                _config.Port,
-                _relayAddress,
-                request.Header.TransactionId));
+            response.Attributes.Add(MappedAddress(clientEndPoint, request.Header.TransactionId));
 
             // LIFETIME
             response.Attributes.Add(new STUNAttribute(
@@ -1400,6 +1468,15 @@ namespace SIPSorcery.Net
                         }
                     }
                 }
+            }
+
+            foreach (var kvp in _tcpControls)
+            {
+                var allocation = kvp.Value.Allocation;
+                if (allocation != null && IsLive(allocation)) continue;
+                if ((now - kvp.Value.LastMessage).TotalSeconds < _config.TcpIdleTimeoutSeconds) continue;
+                logger.LogDebug("TURN: closing an idle TCP connection without an allocation.");
+                try { kvp.Key.Dispose(); } catch { }
             }
         }
 
