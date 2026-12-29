@@ -6,7 +6,7 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
-## [10.0.25] - SpawnDev fork (not released)
+## [10.0.25] - SpawnDev fork (2026-12-28)
 
 ### Security
 - **A process could end with a stack overflow while it received.** A receive that completes at once was handled inside the one before. A TURN server
