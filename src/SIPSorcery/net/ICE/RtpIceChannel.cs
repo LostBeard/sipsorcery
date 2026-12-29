@@ -131,58 +131,24 @@ namespace SIPSorcery.Net
             protected const int REVEIVE_TCP_BUFFER_SIZE = RECEIVE_BUFFER_SIZE * 2;
 
             protected int m_recvOffset;
+            private bool m_isAtEnd;
             public IceTcpReceiver(Socket socket, int mtu = REVEIVE_TCP_BUFFER_SIZE) : base(socket, mtu)
             {
                 m_recvOffset = 0;
             }
 
             /// <inheritdoc/>
-            protected override bool CanReceive => !m_isClosed && m_socket.Connected;
+            protected override bool CanReceive => !m_isClosed && !m_isAtEnd && m_socket.Connected;
 
             /// <inheritdoc/>
-            protected override void ReceiveNext()
+            protected override int GetReceiveOffset()
             {
-                if (!CanReceive)
+                //Discard fragmentation buffer as seems that we will have an incorrect result based in cached values
+                if (m_recvOffset < 0 || m_recvOffset >= m_recvBuffer.Length)
                 {
-                    m_isRunningReceive = false;
-                    return;
+                    m_recvOffset = 0;
                 }
-
-                try
-                {
-                    EndPoint recvEndPoint = m_addressFamily == AddressFamily.InterNetwork ? new IPEndPoint(IPAddress.Any, 0) : new IPEndPoint(IPAddress.IPv6Any, 0);
-                    var recvLength = m_recvBuffer.Length - m_recvOffset;
-                    //Discard fragmentation buffer as seems that we will have an incorrect result based in cached values
-                    if (recvLength <= 0 || m_recvOffset < 0)
-                    {
-                        m_recvOffset = 0;
-                        recvLength = m_recvBuffer.Length;
-                    }
-                    m_socket.BeginReceiveFrom(m_recvBuffer, m_recvOffset, recvLength, SocketFlags.None, ref recvEndPoint, EndReceiveFrom, null);
-                }
-                // Thrown when socket is closed. Can be safely ignored.
-                // This exception can be thrown in response to an ICMP packet. The problem is the ICMP packet can be a false positive.
-                // For example if the remote RTP socket has not yet been opened the remote host could generate an ICMP packet for the 
-                // initial RTP packets. Experience has shown that it's not safe to close an RTP connection based solely on ICMP packets.
-                catch (ObjectDisposedException)
-                {
-                    m_isRunningReceive = false;
-                }
-                catch (SocketException sockExcp)
-                {
-                    m_isRunningReceive = false;
-                    logger.LogWarning(sockExcp, "Socket error {SocketErrorCode} in IceTcpReceiver.BeginReceiveFrom. {ErrorMessage}", sockExcp.SocketErrorCode, sockExcp.Message);
-                    //Close(sockExcp.Message);
-                }
-                catch (Exception excp)
-                {
-                    m_isRunningReceive = false;
-                    // From https://github.com/dotnet/corefx/blob/e99ec129cfd594d53f4390bf97d1d736cff6f860/src/System.Net.Sockets/src/System/Net/Sockets/Socket.cs#L3262
-                    // the BeginReceiveFrom will only throw if there is an problem with the arguments or the socket has been disposed of. In that
-                    // case the socket can be considered to be unusable and there's no point trying another receive.
-                    logger.LogError(excp, "Exception IceTcpReceiver.BeginReceiveFrom. {ErrorMessage}", excp.Message);
-                    Close(excp.Message);
-                }
+                return m_recvOffset;
             }
 
             /// <summary>
@@ -202,6 +168,13 @@ namespace SIPSorcery.Net
                         if (bytesRead > 0)
                         {
                             ProcessRawBuffer(bytesRead + m_recvOffset, remoteEP as IPEndPoint);
+                        }
+                        else if (m_socket.Connected && m_socket.Poll(0, SelectMode.SelectRead) && m_socket.Available == 0)
+                        {
+                            // The server has ended the connection. The socket still says that it is connected, and each further receive gives nothing
+                            // at once. It is asked, because SendOverTCP can have replaced the connection that this receive belonged to.
+                            m_isAtEnd = true;
+                            Close("The server closed the connection.");
                         }
                     }
                     else
@@ -383,9 +356,16 @@ namespace SIPSorcery.Net
             {
                 if (!m_isClosed)
                 {
-                    if (m_socket != null && m_socket.Connected)
+                    try
                     {
-                        m_socket?.Disconnect(false);
+                        if (m_socket != null && m_socket.Connected)
+                        {
+                            m_socket.Disconnect(false);
+                        }
+                    }
+                    catch (SocketException)
+                    {
+                        // The connection is gone already.
                     }
                     base.Close(reason);
                 }

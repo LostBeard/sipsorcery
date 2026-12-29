@@ -1069,6 +1069,10 @@ namespace SIPSorcery.Net
 
             allocation.ChannelBindings[channelNumber] = peerEndpoint;
             allocation.ReverseChannelBindings[peerEndpoint.ToString()] = channelNumber;
+            // RFC 8656 Section 12: binding a channel, and refreshing the binding, also creates or refreshes the permission for the peer. Chrome
+            // depends on it: it refreshes the permission itself once, after 240 s, and from then on only the channel. Without this
+            // line every relayed connection of a browser went silent after 240 + 300 = 540 s.
+            allocation.Permissions[peerAddr.Address.ToString()] = DateTime.UtcNow.AddSeconds(PERMISSION_LIFETIME_SECONDS);
 
             logger.LogDebug("TURN channel bind: 0x{Channel:X4} -> {Peer}.", channelNumber, peerEndpoint);
 

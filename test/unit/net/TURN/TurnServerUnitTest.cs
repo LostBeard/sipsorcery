@@ -406,6 +406,55 @@ namespace SIPSorcery.Net.UnitTests
         }
 
         /// <summary>
+        /// A ChannelBind also creates or refreshes the permission for the peer (RFC 8656 Section 12). Chrome refreshes only the channel
+        /// once it has one, so without this its relayed connections went silent after nine minutes.
+        /// </summary>
+        [Fact]
+        public async Task ChannelBindRefreshesThePermission()
+        {
+            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
+
+            var (server, port) = CreateTurnServer();
+            using var client = await ConnectTcpClient(port);
+            var stream = client.GetStream();
+            var hmacKey = ComputeHmacKey(TEST_USERNAME, TEST_REALM, TEST_PASSWORD);
+            await AllocateWithAuth(stream, hmacKey);
+            var allocation = server.Allocations.Values.First();
+
+            using var peer = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            var peerEndpoint = (IPEndPoint)peer.Client.LocalEndPoint;
+            var createPerm = new STUNMessage(STUNMessageTypesEnum.CreatePermission);
+            createPerm.AddXORPeerAddressAttribute(peerEndpoint.Address, peerEndpoint.Port);
+            await SendStunMessage(stream, createPerm, hmacKey);
+            await ReceiveStunMessage(stream);
+
+            // The permission has run out: the time since it was given has passed.
+            var peerIp = peerEndpoint.Address.ToString();
+            Assert.True(allocation.Permissions.ContainsKey(peerIp));
+            allocation.Permissions[peerIp] = DateTime.UtcNow.AddSeconds(-1);
+
+            var channelBind = new STUNMessage(STUNMessageTypesEnum.ChannelBind);
+            channelBind.Attributes.Add(new STUNAttribute(STUNAttributeTypesEnum.ChannelNumber, new byte[] { 0x40, 0x00, 0, 0 }));
+            channelBind.AddXORPeerAddressAttribute(peerEndpoint.Address, peerEndpoint.Port);
+            await SendStunMessage(stream, channelBind, hmacKey);
+            Assert.Equal(STUNMessageTypesEnum.ChannelBindSuccessResponse, (await ReceiveStunMessage(stream)).Header.MessageType);
+
+            // What the peer sends arrives again.
+            var sent = Encoding.UTF8.GetBytes("still");
+            await peer.SendAsync(sent, sent.Length, new IPEndPoint(IPAddress.Loopback, allocation.RelayEndPoint.Port));
+            var frame = new byte[4 + sent.Length];
+            using var cts = new CancellationTokenSource(3000);
+            for (var read = 0; read < frame.Length;)
+            {
+                var n = await stream.ReadAsync(frame, read, frame.Length - read, cts.Token);
+                Assert.True(n > 0, "the connection was closed");
+                read += n;
+            }
+            Assert.Equal("still", Encoding.UTF8.GetString(frame, 4, sent.Length));
+            Assert.True(allocation.Permissions[peerIp] > DateTime.UtcNow.AddSeconds(200), "the permission was not refreshed");
+        }
+
+        /// <summary>
         /// Tests that a SendIndication relays data to the peer via the relay socket.
         /// </summary>
         [Fact]

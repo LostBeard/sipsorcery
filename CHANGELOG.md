@@ -6,6 +6,17 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
+## [10.0.25] - SpawnDev fork (not released)
+
+### Security
+- **A process could end with a stack overflow while it received.** A receive that completes at once was handled inside the one before. A TURN server
+  that ends its TCP connection gives such receives without end, so each client that used it over TCP died when the server was restarted. Many
+  empty UDP packets in a row nested in the same way (`UdpReceiver`, `SIPUDPChannel`). They are handled in a loop now, and a connection that the server ended is closed.
+
+### Fixed
+- **TURN server: a relayed connection of a browser went silent after nine minutes.** ChannelBind did not create or refresh the permission for the peer
+  (RFC 8656 Section 12). Chrome refreshes the permission itself once, after 240 s, and then only the channel, so it ran out after 540 s.
+
 ## [10.0.24] - SpawnDev fork (2026-12-28)
 
 The SCTP sender (data channels). The numbers are from a simulated line, the same for every version (`SctpLinkUnitTest`).

@@ -105,12 +105,24 @@ namespace SIPSorcery.SIP
         public SIPUDPChannel(IPAddress listenAddress, int listenPort) : this(new IPEndPoint(listenAddress, listenPort))
         { }
 
+        /// <summary>
+        /// Receives until a receive has to wait. One that completes at once is handled here: the system calls the callback inside
+        /// BeginReceiveFrom then, and handling it there put each receive on the stack of the one before.
+        /// </summary>
         private void Receive()
         {
             try
             {
-                EndPoint recvEndPoint = (ListeningIPAddress.AddressFamily == AddressFamily.InterNetwork) ? new IPEndPoint(IPAddress.Any, 0) : new IPEndPoint(IPAddress.IPv6Any, 0);
-                m_udpSocket.BeginReceiveFrom(m_recvBuffer, 0, m_recvBuffer.Length, SocketFlags.None, ref recvEndPoint, EndReceiveFrom, null);
+                while (!Closed)
+                {
+                    EndPoint recvEndPoint = (ListeningIPAddress.AddressFamily == AddressFamily.InterNetwork) ? new IPEndPoint(IPAddress.Any, 0) : new IPEndPoint(IPAddress.IPv6Any, 0);
+                    IAsyncResult ar = m_udpSocket.BeginReceiveFrom(m_recvBuffer, 0, m_recvBuffer.Length, SocketFlags.None, ref recvEndPoint, OnReceiveCompleted, null);
+                    if (!ar.CompletedSynchronously)
+                    {
+                        return;
+                    }
+                    EndReceiveFrom(ar);
+                }
             }
             catch (ObjectDisposedException) { } // Thrown when socket is closed. Can be safely ignored.
             catch (Exception excp)
@@ -121,6 +133,15 @@ namespace SIPSorcery.SIP
                 logger.LogError(excp, "Exception SIPUDPChannel.Receive. {ErrorMessage}", excp.Message);
                 logger.LogDebug("SIPUDPChannel socket on {ListeningEndPoint} listening halted.", ListeningEndPoint);
                 Closed = true;
+            }
+        }
+
+        private void OnReceiveCompleted(IAsyncResult ar)
+        {
+            if (!ar.CompletedSynchronously)
+            {
+                EndReceiveFrom(ar);
+                Receive();
             }
         }
 
@@ -193,13 +214,6 @@ namespace SIPSorcery.SIP
             catch (Exception excp)
             {
                 logger.LogError(excp, "Exception SIPUDPChannel EndReceiveFrom. {ErrorMesssage}", excp.Message);
-            }
-            finally
-            {
-                if (!Closed)
-                {
-                    Receive();
-                }
             }
         }
 

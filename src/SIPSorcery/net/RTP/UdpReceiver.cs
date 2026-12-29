@@ -53,6 +53,8 @@ public class UdpReceiver
     protected bool m_isClosed;
     protected bool m_isRunningReceive;
     private readonly object m_receiveLock = new object();
+    private volatile int m_receiveThread;   // the thread that handles a receive inside ReceiveNext, or 0
+    private bool m_receiveAgain;             // set by that thread only
     protected IPEndPoint m_localEndPoint;
     protected AddressFamily m_addressFamily;
 
@@ -133,18 +135,65 @@ public class UdpReceiver
     /// Starts the next receive of the running loop, or ends the loop when the socket can no longer receive. Only the loop itself and
     /// <see cref="BeginReceiveFrom"/>, which starts it, may call this.
     /// </summary>
+    /// <remarks>
+    /// A receive that completes at once is handled here, in a loop. The system calls the callback inside BeginReceiveFrom then, and
+    /// handling it there put each receive on the stack of the one before: a run of them ended the process with a stack overflow.
+    /// </remarks>
     protected virtual void ReceiveNext()
     {
-        if (!CanReceive)
+        if (m_receiveThread == Environment.CurrentManagedThreadId)
         {
-            m_isRunningReceive = false;
+            // Called by EndReceiveFrom out of the loop below.
+            m_receiveAgain = true;
             return;
         }
 
+        do
+        {
+            m_receiveAgain = false;
+
+            if (!CanReceive)
+            {
+                m_isRunningReceive = false;
+                return;
+            }
+
+            IAsyncResult ar = StartReceive();
+            if (ar == null || !ar.CompletedSynchronously)
+            {
+                return;
+            }
+
+            m_receiveThread = Environment.CurrentManagedThreadId;
+            try
+            {
+                EndReceiveFrom(ar);
+            }
+            finally
+            {
+                m_receiveThread = 0;
+            }
+        }
+        while (m_receiveAgain);
+    }
+
+    /// <summary>The callback of a receive. One that completed at once is handled by <see cref="ReceiveNext"/>, which started it.</summary>
+    private void OnReceiveCompleted(IAsyncResult ar)
+    {
+        if (!ar.CompletedSynchronously)
+        {
+            EndReceiveFrom(ar);
+        }
+    }
+
+    /// <summary>Starts one receive on the socket. Null, and the loop has ended, if that failed.</summary>
+    private IAsyncResult StartReceive()
+    {
         try
         {
             EndPoint recvEndPoint = m_addressFamily == AddressFamily.InterNetwork ? new IPEndPoint(IPAddress.Any, 0) : new IPEndPoint(IPAddress.IPv6Any, 0);
-            m_socket.BeginReceiveFrom(m_recvBuffer, 0, m_recvBuffer.Length, SocketFlags.None, ref recvEndPoint, EndReceiveFrom, null);
+            int offset = GetReceiveOffset();
+            return m_socket.BeginReceiveFrom(m_recvBuffer, offset, m_recvBuffer.Length - offset, SocketFlags.None, ref recvEndPoint, OnReceiveCompleted, null);
         }
         catch (ObjectDisposedException)
         {
@@ -157,9 +206,9 @@ public class UdpReceiver
             // reflects a transient condition on the remote side — for example the remote RTP socket
             // has not been opened yet, or an endpoint change during hold/transfer left a stale route.
             // The local socket remains usable, so we log and allow the next BeginReceiveFrom attempt
-            // from the EndReceiveFrom finally block rather than tearing down the receive loop.
+            // rather than closing the socket.
             m_isRunningReceive = false;
-            logger.LogWarning("Socket error {SocketErrorCode} in UdpReceiver.BeginReceiveFrom. {Message}", sockExcp.SocketErrorCode, sockExcp.Message);
+            logger.LogWarning("Socket error {SocketErrorCode} in {Receiver}.BeginReceiveFrom. {Message}", sockExcp.SocketErrorCode, GetType().Name, sockExcp.Message);
         }
         catch (Exception excp)
         {
@@ -167,10 +216,14 @@ public class UdpReceiver
             // From https://github.com/dotnet/corefx/blob/e99ec129cfd594d53f4390bf97d1d736cff6f860/src/System.Net.Sockets/src/System/Net/Sockets/Socket.cs#L3262
             // the BeginReceiveFrom will only throw if there is an problem with the arguments or the socket has been disposed of. In that
             // case the socket can be considered to be unusable and there's no point trying another receive.
-            logger.LogError(excp, "Exception UdpReceiver.BeginReceiveFrom. {ErrorMessage}", excp.Message);
+            logger.LogError(excp, "Exception {Receiver}.BeginReceiveFrom. {ErrorMessage}", GetType().Name, excp.Message);
             Close(excp.Message);
         }
+        return null;
     }
+
+    /// <summary>Where in the receive buffer the next receive begins: behind what is kept from the last one.</summary>
+    protected virtual int GetReceiveOffset() => 0;
 
     /// <summary>
     /// Handler for end of the begin receive call.

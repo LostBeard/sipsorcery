@@ -76,7 +76,7 @@
     <PackageTags>SIP WebRTC VoIP RTP SDP STUN ICE SIPSorcery SpawnDev Fork</PackageTags>
     <PackageReleaseNotes>v10.0.24 (SpawnDev fork): security: a malformed SACK can no longer stop a connection. The SCTP sender uses the line: 6 MB in 50 ms instead of 0.7 s on a LAN, up to 45 times faster over Wi-Fi, no more packets sent twice, no wait of 3 s and more when the first packet of a connection is lost. Full history: CHANGELOG.md.</PackageReleaseNotes>
     <NeutralLanguage>en</NeutralLanguage>
-    <Version>10.0.24</Version>
+    <Version>10.0.25-local.1</Version>
     <!-- AssemblyVersion / FileVersion derive from Version. They were pinned to 10.0.10 by hand and went stale:
          10.0.11 and 10.0.12 shipped reporting 10.0.10 (found 2026-11-29 in a nuget.org consumer check). -->
     <!-- AssemblyName stays as default (SIPSorcery) - matches upstream so source code
