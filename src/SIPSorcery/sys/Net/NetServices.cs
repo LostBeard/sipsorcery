@@ -231,6 +231,9 @@ namespace SIPSorcery.Sys
             return CreateBoundSocket(port, bindAddress, ProtocolType.Tcp, requireEvenPort, useDualMode);
         }
 
+        /// <summary>Test hook: called before each attempt to bind, with its number.</summary>
+        internal static Action<int> BeforeBind;
+
         /// <summary>
         /// Attempts to create and bind a socket with defined protocol. The socket is always created with the ExclusiveAddressUse socket option
         /// set to accommodate a Windows 10 .Net Core socket bug where the same port can be bound to two different
@@ -271,6 +274,7 @@ namespace SIPSorcery.Sys
                 try
                 {
                     socket = CreateSocket(addressFamily, protocolType, useDualMode);
+                    BeforeBind?.Invoke(bindAttempts);
                     BindSocket(socket, bindAddress, port);
                     int boundPort = (socket.LocalEndPoint as IPEndPoint).Port;
 
@@ -319,6 +323,13 @@ namespace SIPSorcery.Sys
                         // attempting to bind at the same time.
                         logger.LogWarning("Access denied exception attempting to bind socket, attempt {BindAttempts}.", bindAttempts);
                         success = false;
+                    }
+                    else if (sockExcp.SocketErrorCode == SocketError.NoBufferSpaceAvailable && port == 0 && bindAttempts < MAXIMUM_UDP_PORT_BIND_ATTEMPTS - 1)
+                    {
+                        // Windows refuses a socket now and then while many are made (seen once in about 60 starts of five WebRTC peers), and has one a moment later.
+                        logger.LogWarning("No buffer space exception attempting to bind socket, attempt {BindAttempts}.", bindAttempts);
+                        success = false;
+                        System.Threading.Thread.Sleep(5 + bindAttempts * 5);
                     }
                     else
                     {
