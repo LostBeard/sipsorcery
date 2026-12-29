@@ -140,6 +140,13 @@ namespace SIPSorcery.Net
         private BcTlsCrypto _crypto;
         private DtlsSrtpTransport _dtlsHandle;
         private Task _iceInitiateGatheringTask;
+
+        /// <summary>
+        /// Completes when the local addresses are known. <see cref="createOffer"/> and <see cref="createAnswer"/> block until then: wait for this first
+        /// where a thread must not be blocked.
+        /// </summary>
+        public Task IceGatheringStarted => _iceInitiateGatheringTask;
+
         private readonly TaskCompletionSource<bool> _iceCompletedGatheringTask = new();
 
         private Dictionary<string, int> _rtpExtensionsUsed; // < Uri, Id>
@@ -413,7 +420,9 @@ namespace SIPSorcery.Net
             // This job was moved to a background thread as it was observed that interacting with the OS network
             // calls and/or initialising DNS was taking up to 600ms, see
             // https://github.com/sipsorcery-org/sipsorcery/issues/456.
-            _iceInitiateGatheringTask = Task.Run(_rtpIceChannel.StartGathering);
+            // A thread of its own, not one of the pool: createOffer and createAnswer block until this is done. On a busy PC every pool thread was taken by
+            // such a wait while the gathering waited for one, and the pool grows by one or two threads a second.
+            _iceInitiateGatheringTask = Task.Factory.StartNew(_rtpIceChannel.StartGathering, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }
 
         private bool InitializeCertificates(RTCConfiguration configuration)
@@ -485,7 +494,8 @@ namespace SIPSorcery.Net
 
                     try
                     {
-                        bool handshakeResult = await Task.Run(() => DoDtlsHandshake(_dtlsHandle)).ConfigureAwait(false);
+                        bool handshakeResult = await Task.Factory.StartNew(() => DoDtlsHandshake(_dtlsHandle), CancellationToken.None,
+                            TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false); // it blocks for several round trips: not a pool thread
 
                         connectionState = handshakeResult ? RTCPeerConnectionState.connected : connectionState = RTCPeerConnectionState.failed;
                         onconnectionstatechange?.Invoke(connectionState);
