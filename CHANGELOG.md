@@ -6,7 +6,7 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
-## [10.0.26] - SpawnDev fork (not released)
+## [10.0.26] - SpawnDev fork (2026-12-31)
 
 ### Fixed
 - **STUN / TURN server: clients were told the server's own address** when it stands behind a router with them or shares their network, instead of the public one (`TurnServer.ClientAddress`).
