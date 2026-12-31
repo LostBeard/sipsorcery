@@ -184,6 +184,10 @@ namespace SIPSorcery.Net
         {
             SetState(RTCSctpTransportState.Connecting);
             RTCSctpAssociation.Init();
+            if (RTCSctpAssociation.State == SctpAssociationState.Established)
+            {
+                state = RTCSctpTransportState.Connected; // the peer's start was quicker, and its event may have come before "Connecting"
+            }
         }
 
         /// <summary>

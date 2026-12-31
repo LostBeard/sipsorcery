@@ -74,9 +74,9 @@
     <RepositoryType>git</RepositoryType>
     <RepositoryBranch>master</RepositoryBranch>
     <PackageTags>SIP WebRTC VoIP RTP SDP STUN ICE SIPSorcery SpawnDev Fork</PackageTags>
-    <PackageReleaseNotes>v10.0.26 (SpawnDev fork): the STUN server tells clients their own public address, vanished TURN clients over TCP are let go, and making connections no longer holds threads of the shared pool. Full history: CHANGELOG.md.</PackageReleaseNotes>
+    <PackageReleaseNotes>v10.0.27 (SpawnDev fork): data channels open however long the other side takes to start; before, a busy PC could stay "connected" without them. Full history: CHANGELOG.md.</PackageReleaseNotes>
     <NeutralLanguage>en</NeutralLanguage>
-    <Version>10.0.26</Version>
+    <Version>10.0.27</Version>
     <!-- AssemblyVersion / FileVersion derive from Version. They were pinned to 10.0.10 by hand and went stale:
          10.0.11 and 10.0.12 shipped reporting 10.0.10 (found 2026-11-29 in a nuget.org consumer check). -->
     <!-- AssemblyName stays as default (SIPSorcery) - matches upstream so source code

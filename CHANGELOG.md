@@ -6,6 +6,15 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
+## [10.0.27] - SpawnDev fork (2026-12-31)
+
+### Fixed
+- **A connection could stay "connected" with data channels that never opened.** The SCTP association had 2 s to come up after the DTLS handshake, then it was closed for good. A peer whose cores are all
+  busy can need longer. There is no limit now as long as the DTLS connection lives, as in the browsers; the INIT and the COOKIE ECHO are repeated after 1 s, 2 s and then every 3 s.
+- **The timer that repeats the INIT was made after the INIT had been sent.** When the association was up before that, the timer ran on and closed it about 4 s later.
+- **A COOKIE ECHO that came again, because its COOKIE ACK was lost, got no answer** (RFC 4960 5.2.4), so that peer gave up. And one that came while the own INIT was unanswered was refused.
+- **A start of our own could overwrite the association that the peer's start had just made.**
+
 ## [10.0.26] - SpawnDev fork (2026-12-31)
 
 ### Fixed

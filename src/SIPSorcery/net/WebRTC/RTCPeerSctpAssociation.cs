@@ -77,6 +77,7 @@ namespace SIPSorcery.Net
             : base(rtcSctpTransport, null, srcPort, dstPort, DEFAULT_DTLS_MTU, dtlsPort)
         {
             _rtcSctpTransport = rtcSctpTransport;
+            MaxInitRetransmits = null;
             logger.LogDebug("SCTP creating DTLS based association, is DTLS client {IsDtlsClient}, ID {ID}.", _rtcSctpTransport.IsDtlsClient, ID);
 
             OnData += OnDataFrameReceived;

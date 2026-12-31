@@ -65,19 +65,20 @@ namespace SIPSorcery.Net
         private const byte SHUTDOWN_CHUNK_TBIT_FLAG = 0x01;
 
         /// <summary>
-        /// Length of time to wait for the INIT ACK response after sending an INIT.
+        /// Time until an unanswered INIT or COOKIE ECHO is sent again. It doubles with each repeat, up to <see cref="T1_MAX_MILLISECONDS"/>.
         /// </summary>
-        private const int T1_INIT_TIMER_MILLISECONDS = 1000;
+        private const int T1_TIMER_MILLISECONDS = 1000;
 
-        private const int MAX_INIT_RETRANSMITS = 3;
+        /// <summary>The longest time between two repeats, that of Chrome (dcsctp).</summary>
+        private const int T1_MAX_MILLISECONDS = 3000;
 
         /// <summary>
-        /// Length of time to wait for the COOKIE ACK response after sending a COOKIE ECHO.
+        /// How often an INIT or COOKIE ECHO is repeated before the association is given up: Max.Init.Retransmits, RFC 4960 15. Null for no
+        /// limit, as in the browsers: over DTLS the connection itself says whether the peer is there, and one that is only slow to start its
+        /// SCTP must not end up "connected" with data channels that never open.
         /// </summary>
-        private const int T1_COOKIE_TIMER_MILLISECONDS = 1000;
+        internal int? MaxInitRetransmits = 8;
 
-        private const int MAX_COOKIE_ECHO_RETRANSMITS = 3;
-         
         private static ILogger logger = LogFactory.CreateLogger<SctpAssociation>();
 
         SctpTransport _sctpTransport;
@@ -89,8 +90,13 @@ namespace SIPSorcery.Net
         private bool _wasAborted;
         private bool _wasShutdown;
         private bool _initialisationFailed;
-        private int _initRetransmits;
-        private int _cookieEchoRetransmits;
+        private bool _isStopped;
+
+        /// <summary>
+        /// Guards the state while the association is made: the thread that starts it and the one that receives the peer's start meet here.
+        /// Never held while something is sent or an event is raised.
+        /// </summary>
+        private readonly object _startLock = new object();
 
         /// <summary>
         /// Handles logic for DATA chunk receives (fragmentation, in order delivery etc).
@@ -106,20 +112,14 @@ namespace SIPSorcery.Net
         internal bool IsSenderRunning => _dataSender?.IsRunning == true;
 
         /// <summary>
-        /// T1 init timer to monitor an INIT request sent to a remote peer.
+        /// The T1 timer, for the INIT or COOKIE ECHO in <see cref="_t1Packet"/> that waits for its answer.
         /// </summary>
         /// <remarks>
-        /// https://tools.ietf.org/html/rfc4960#section-5.1 (section A)
+        /// https://tools.ietf.org/html/rfc4960#section-5.1 (sections A and C)
         /// </remarks>
-        private Timer _t1Init;
-
-        /// <summary>
-        /// T1 init timer to monitor an COOKIE ECHO request sent to a remote peer.
-        /// </summary>
-        /// <remarks>
-        /// https://tools.ietf.org/html/rfc4960#section-5.1 (section C)
-        /// </remarks>
-        private Timer _t1Cookie;
+        private Timer _t1;
+        private SctpPacket _t1Packet;
+        private int _t1Repeats;
 
         /// <summary>
         /// The total size (in bytes) of outgoing user data queued in the <see cref="SctpDataSender"/>.
@@ -342,7 +342,9 @@ namespace SIPSorcery.Net
         /// <param name="cookie">The echoed cookie that was returned from the remote party.</param>
         public void GotCookie(SctpTransportCookie cookie)
         {
-            // The CookieEchoed state is allowed, even though a cookie should be creating a brand
+            bool isNew = false;
+
+            // The CookieWait and CookieEchoed states are allowed, even though a cookie should be creating a brand
             // new association rather than one that has already sent an INIT, in order to deal with
             // a race condition where both SCTP end points attempt to establish the association at
             // the same time using the same ports.
@@ -350,39 +352,58 @@ namespace SIPSorcery.Net
             {
                 logger.LogWarning("SCTP association cannot initialise with a cookie after an abort or shutdown.");
             }
-            else if (!(State == SctpAssociationState.Closed || State == SctpAssociationState.CookieEchoed))
-            {
-                throw new ApplicationException($"SCTP association cannot initialise with a cookie in state {State}.");
-            }
             else
             {
-                _sctpSourcePort = cookie.SourcePort;
-                _sctpDestinationPort = cookie.DestinationPort;
-                VerificationTag = cookie.Tag;
-                ARwnd = cookie.ARwnd;
-                Destination = !string.IsNullOrEmpty(cookie.RemoteEndPoint) ?
-                    IPSocket.Parse(cookie.RemoteEndPoint) : null;
-
-                if (_dataReceiver == null)
+                lock (_startLock)
                 {
-                    _dataReceiver = new SctpDataReceiver(ARwnd, _defaultMTU, cookie.RemoteTSN);
+                    if (State == SctpAssociationState.Established)
+                    {
+                        if (cookie.RemoteTag != _remoteVerificationTag || cookie.Tag != VerificationTag)
+                        {
+                            throw new ApplicationException($"SCTP association cannot initialise with the cookie of another association in state {State}.");
+                        }
+                        // The peer did not get our COOKIE ACK and asks again: only the answer is repeated (RFC 4960 5.2.4 D).
+                    }
+                    else if (State == SctpAssociationState.Closed || State == SctpAssociationState.CookieWait || State == SctpAssociationState.CookieEchoed)
+                    {
+                        _sctpSourcePort = cookie.SourcePort;
+                        _sctpDestinationPort = cookie.DestinationPort;
+                        VerificationTag = cookie.Tag;
+                        ARwnd = cookie.ARwnd;
+                        Destination = !string.IsNullOrEmpty(cookie.RemoteEndPoint) ?
+                            IPSocket.Parse(cookie.RemoteEndPoint) : null;
+
+                        if (_dataReceiver == null)
+                        {
+                            _dataReceiver = new SctpDataReceiver(ARwnd, _defaultMTU, cookie.RemoteTSN);
+                        }
+
+                        if (_dataSender == null)
+                        {
+                            _dataSender = new SctpDataSender(ID, this.SendChunk, _defaultMTU, cookie.TSN, cookie.RemoteARwnd);
+                            _dataSender.OnBufferedAmountDecreased = () => OnSendBufferedAmountDecreased?.Invoke();
+                            ApplyBurstSettings();
+                        }
+
+                        InitRemoteProperties(cookie.RemoteTag, cookie.RemoteTSN, cookie.RemoteARwnd);
+
+                        State = SctpAssociationState.Established;
+                        isNew = true;
+                    }
+                    else
+                    {
+                        throw new ApplicationException($"SCTP association cannot initialise with a cookie in state {State}.");
+                    }
                 }
 
-                if (_dataSender == null)
+                StopT1();
+                SendChunk(new SctpChunk(SctpChunkType.COOKIE_ACK));
+
+                if (isNew)
                 {
-                    _dataSender = new SctpDataSender(ID, this.SendChunk, _defaultMTU, cookie.TSN, cookie.RemoteARwnd);
-                    _dataSender.OnBufferedAmountDecreased = () => OnSendBufferedAmountDecreased?.Invoke();
-                    ApplyBurstSettings();
+                    SetState(SctpAssociationState.Established);
+                    _dataSender.StartSending();
                 }
-
-                InitRemoteProperties(cookie.RemoteTag, cookie.RemoteTSN, cookie.RemoteARwnd);
-
-                var cookieAckChunk = new SctpChunk(SctpChunkType.COOKIE_ACK);
-                SendChunk(cookieAckChunk);
-
-                SetState(SctpAssociationState.Established);
-                _dataSender.StartSending();
-                CancelTimers();
             }
         }
 
@@ -450,8 +471,8 @@ namespace SIPSorcery.Net
                             break;
 
                         case var ct when ct == SctpChunkType.COOKIE_ACK && State == SctpAssociationState.CookieEchoed:
+                            StopT1();
                             SetState(SctpAssociationState.Established);
-                            CancelTimers();
                             _dataSender.StartSending();
                             break;
 
@@ -519,11 +540,7 @@ namespace SIPSorcery.Net
 
                         case var ct when ct == SctpChunkType.INIT_ACK && State == SctpAssociationState.CookieWait:
 
-                            if (_t1Init != null)
-                            {
-                                _t1Init.Dispose();
-                                _t1Init = null;
-                            }
+                            StopT1();
 
                             var initAckChunk = chunk as SctpInitChunk;
 
@@ -563,11 +580,10 @@ namespace SIPSorcery.Net
                                     cookieEchoPkt.AddChunk(errChunk);
                                 }
 
-                                SendPacket(cookieEchoPkt);
+                                // State and timer first: the answer can be here before the call that sends returns.
                                 SetState(SctpAssociationState.CookieEchoed);
-
-                                _t1Cookie = new Timer(T1CookieTimerExpired, cookieEchoPkt, Timeout.Infinite, Timeout.Infinite);
-                                _t1Cookie.Change(T1_COOKIE_TIMER_MILLISECONDS, T1_COOKIE_TIMER_MILLISECONDS);
+                                StartT1(cookieEchoPkt);
+                                SendPacket(cookieEchoPkt);
                             }
                             break;
 
@@ -707,7 +723,7 @@ namespace SIPSorcery.Net
                 SctpShutdownChunk shutdownChunk = new SctpShutdownChunk(ackTSN);
                 SendChunk(shutdownChunk);
 
-                _dataSender.Close();
+                StopSending();
             }
         }
 
@@ -734,7 +750,7 @@ namespace SIPSorcery.Net
 
                 OnAborted?.Invoke(errorCause.CauseCode.ToString());
 
-                _dataSender.Close();
+                StopSending();
             }
         }
 
@@ -742,7 +758,15 @@ namespace SIPSorcery.Net
         /// Ends the send thread, for an association that is over whoever ended it. Only <see cref="Shutdown"/> and <see cref="Abort"/> did,
         /// so the side whose peer left first kept its thread, and the resends of what was never acknowledged, for good.
         /// </summary>
-        internal void StopSending() => _dataSender?.Close();
+        internal void StopSending()
+        {
+            lock (_startLock)
+            {
+                _isStopped = true;
+            }
+            StopT1();
+            _dataSender?.Close();
+        }
 
         /// <summary>
         /// Updates the state of the association.
@@ -776,13 +800,17 @@ namespace SIPSorcery.Net
                 initChunk.ForwardTsnSupported = true; // SpawnDev: we honour FORWARD TSN (see SctpDataReceiver.OnForwardTsn)
                 init.AddChunk(initChunk);
 
-                SetState(SctpAssociationState.CookieWait);
-
-                byte[] buffer = init.GetBytes();
-                _sctpTransport.Send(ID, buffer, 0, buffer.Length);
-
-                _t1Init = new Timer(T1InitTimerExpired, init, Timeout.Infinite, Timeout.Infinite);
-                _t1Init.Change(T1_INIT_TIMER_MILLISECONDS, T1_INIT_TIMER_MILLISECONDS);
+                lock (_startLock)
+                {
+                    if (State != SctpAssociationState.Closed)
+                    {
+                        return; // the peer's start has made the association since the caller looked
+                    }
+                    State = SctpAssociationState.CookieWait;
+                    StartT1(init); // before it is sent: the answer can be here before the call that sends returns
+                }
+                OnAssociationStateChanged?.Invoke(SctpAssociationState.CookieWait);
+                SendPacket(init);
             }
         }
 
@@ -820,58 +848,73 @@ namespace SIPSorcery.Net
             }
         }
 
-        private void CancelTimers()
+        /// <summary>
+        /// Repeats a packet until <see cref="StopT1"/>, or the start of another one.
+        /// </summary>
+        private void StartT1(SctpPacket packet)
         {
-            if (_t1Init != null)
+            lock (_startLock)
             {
-                _t1Init.Dispose();
-                _t1Init = null;
-            }
-
-            if (_t1Cookie != null)
-            {
-                _t1Cookie.Dispose();
-                _t1Cookie = null;
+                _t1?.Dispose();
+                _t1 = null;
+                if (!_isStopped)
+                {
+                    _t1Packet = packet;
+                    _t1Repeats = 0;
+                    _t1 = new Timer(T1Expired, packet, T1_TIMER_MILLISECONDS, Timeout.Infinite);
+                }
             }
         }
 
-        private void T1InitTimerExpired(object state)
+        private void StopT1()
         {
-            if (_initRetransmits >= MAX_INIT_RETRANSMITS)
+            lock (_startLock)
             {
-                _t1Init.Dispose();
-                _t1Init = null;
-                _initialisationFailed = true;
-
-                logger.LogWarning("SCTP timed out waiting for INIT ACK chunk from remote peer.");
-
-                SetState(SctpAssociationState.Closed);
-            }
-            else
-            {
-                var init = state as SctpPacket;
-                SendPacket(init);
-                _initRetransmits++;
+                _t1?.Dispose();
+                _t1 = null;
+                _t1Packet = null;
             }
         }
 
-        private void T1CookieTimerExpired(object state)
+        private void T1Expired(object state)
         {
-            if (_cookieEchoRetransmits >= MAX_COOKIE_ECHO_RETRANSMITS)
+            var packet = (SctpPacket)state;
+            bool givesUp;
+
+            lock (_startLock)
             {
-                _t1Cookie.Dispose();
-                _t1Cookie = null;
-                _initialisationFailed = true;
-
-                logger.LogWarning("SCTP timed out waiting for COOKIE ACK chunk from remote peer.");
-
-                SetState(SctpAssociationState.Closed);
+                if (_t1 == null || packet != _t1Packet)
+                {
+                    return; // answered, or stopped, while this call was on its way
+                }
+                givesUp = _t1Repeats >= MaxInitRetransmits;
+                if (givesUp)
+                {
+                    StopT1();
+                    _initialisationFailed = true;
+                }
+                else
+                {
+                    _t1Repeats++;
+                    _t1.Change(Math.Min(T1_TIMER_MILLISECONDS << Math.Min(_t1Repeats, 10), T1_MAX_MILLISECONDS), Timeout.Infinite);
+                }
             }
-            else
+
+            if (givesUp)
             {
-                var cookieEchoPkt = state as SctpPacket;
-                SendPacket(cookieEchoPkt);
-                _cookieEchoRetransmits++;
+                logger.LogWarning("SCTP timed out waiting for the remote peer in state {State}.", State);
+                SetState(SctpAssociationState.Closed);
+                return;
+            }
+
+            try
+            {
+                SendPacket(packet);
+            }
+            catch (Exception excp)
+            {
+                // The connection below may be closing. An exception that leaves a timer's callback ends the process.
+                logger.LogWarning(excp, "SCTP could not repeat a packet of its start. {ErrorMessage}", excp.Message);
             }
         }
     }

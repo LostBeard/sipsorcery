@@ -503,7 +503,7 @@ namespace SIPSorcery.Net
                         if (connectionState == RTCPeerConnectionState.connected)
                         {
                             await base.Start().ConfigureAwait(false);
-                            await InitialiseSctpTransport().ConfigureAwait(false);
+                            InitialiseSctpTransport();
                         }
                     }
                     catch (Exception excp)
@@ -1529,16 +1529,17 @@ namespace SIPSorcery.Net
         /// peer will NOT attempt to establish the association at this point. It's up to the
         /// application to specify it wants a data channel to initiate the SCTP association attempt.
         /// </summary>
-        private async Task InitialiseSctpTransport()
+        private void InitialiseSctpTransport()
         {
             try
             {
                 sctp.OnStateChanged += OnSctpTransportStateChanged;
                 sctp.Start(_dtlsHandle.Transport, _dtlsHandle.IsClient);
 
-                if (DataChannels.Count > 0)
+                // Without a time limit: a peer that is slow to start its SCTP is still there. OnSctpTransportStateChanged opens the channels.
+                if (DataChannels.Count > 0 && sctp.RTCSctpAssociation.State != SctpAssociationState.Established)
                 {
-                    await InitialiseSctpAssociation().ConfigureAwait(false);
+                    sctp.Associate();
                 }
             }
             catch (Exception excp)
