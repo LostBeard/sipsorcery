@@ -20,6 +20,7 @@ using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using SIPSorcery.Sys;
 using Xunit;
 
 namespace SIPSorcery.Net.UnitTests
@@ -213,16 +214,23 @@ namespace SIPSorcery.Net.UnitTests
         /// started a second loop on the same buffer, for good: one packet was written over another before it was copied, so one was
         /// lost and its neighbour arrived twice, with no socket error.
         /// </summary>
+        /// <remarks>
+        /// The threads here do only what <see cref="RTPChannel.Send(RTPChannelSocketsEnum, IPEndPoint, byte[])"/> does before it sends.
+        /// They used to send as fast as they could, and Windows 10 then drops packets on loopback by itself: two plain sockets
+        /// without any of this code lost as many, so the test failed there every time.
+        /// </remarks>
         [Fact]
-        public async Task SendingWhileReceivingLosesNoPacket()
+        public async Task StartingTheReceiveLoopWhileReceivingLosesNoPacket()
         {
             const int count = 20000, burst = 32, size = 1200;
             var seen = new int[count];
             int received = 0, damaged = 0;
 
-            RTPChannel receiving = new RTPChannel(false, IPAddress.Loopback);
-            RTPChannel sending = new RTPChannel(false, IPAddress.Loopback);
-            receiving.OnRTPDataReceived += (port, from, packet) =>
+            using Socket receiving = NetServices.CreateBoundUdpSocket(0, IPAddress.Loopback);
+            using Socket sending = NetServices.CreateBoundUdpSocket(0, IPAddress.Loopback);
+            receiving.ReceiveBufferSize = 1000000;
+            var receiver = new UdpReceiver(receiving);
+            receiver.OnPacketReceived += (channel, port, from, packet) =>
             {
                 int n = packet.Length == size ? BitConverter.ToInt32(packet, 1) : -1;
                 if (n < 0 || n >= count || BitConverter.ToInt32(packet, size - 4) != n)
@@ -233,21 +241,20 @@ namespace SIPSorcery.Net.UnitTests
                 Interlocked.Increment(ref seen[n]);
                 Interlocked.Increment(ref received);
             };
-            receiving.Start();
-            sending.Start();
-            var to = new IPEndPoint(IPAddress.Loopback, receiving.RTPPort);
-            var back = new IPEndPoint(IPAddress.Loopback, sending.RTPPort);
+            receiver.BeginReceiveFrom();
 
             using var stop = new CancellationTokenSource();
-            var answering = new Task[3];
-            for (int i = 0; i < answering.Length; i++)
+            var starting = new Task[3];
+            for (int i = 0; i < starting.Length; i++)
             {
-                answering[i] = Task.Factory.StartNew(() =>
+                starting[i] = Task.Factory.StartNew(() =>
                 {
-                    var answer = new byte[] { 0x80, 1, 2, 3 };
                     while (!stop.IsCancellationRequested)
                     {
-                        receiving.Send(RTPChannelSocketsEnum.RTP, back, answer);
+                        if (!receiver.IsRunningReceive && !receiver.IsClosed)
+                        {
+                            receiver.BeginReceiveFrom();
+                        }
                     }
                 }, TaskCreationOptions.LongRunning);
             }
@@ -259,7 +266,7 @@ namespace SIPSorcery.Net.UnitTests
                 packet[0] = 0x80;
                 BitConverter.GetBytes(n).CopyTo(packet, 1);
                 BitConverter.GetBytes(n).CopyTo(packet, size - 4);
-                Assert.Equal(SocketError.Success, sending.Send(RTPChannelSocketsEnum.RTP, to, packet));
+                sending.SendTo(packet, receiving.LocalEndPoint);
 
                 // Never more on the way than the socket's buffer holds, so nothing may be lost there.
                 int sent = n + 1;
@@ -271,9 +278,8 @@ namespace SIPSorcery.Net.UnitTests
             }
             await Task.Delay(200);
             stop.Cancel();
-            await Task.WhenAll(answering);
-            receiving.Close("normal");
-            sending.Close("normal");
+            await Task.WhenAll(starting);
+            receiver.Close("normal");
 
             int lost = 0, twice = 0;
             foreach (int times in seen)

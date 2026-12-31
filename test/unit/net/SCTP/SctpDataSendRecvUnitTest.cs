@@ -246,8 +246,11 @@ namespace SIPSorcery.Net.UnitTests
         public void MediumBufferSendWithRandomDrops()
         {
             ushort mtu = 1400;
-            SctpDataReceiver receiver = new SctpDataReceiver(1000, mtu, 0);
-            SctpDataSender sender = new SctpDataSender("dummy", null, mtu, 0, 1000);
+            // The receive window was 1000 bytes, less than one packet: one packet at a time, and the timer, which doubles, for each one that
+            // was dropped. With bad luck that is more than the 5 seconds below: 5 of 3000 runs failed.
+            uint arwnd = SctpAssociation.DEFAULT_ADVERTISED_RECEIVE_WINDOW;
+            SctpDataReceiver receiver = new SctpDataReceiver(arwnd, mtu, 0);
+            SctpDataSender sender = new SctpDataSender("dummy", null, mtu, 0, arwnd);
             sender._burstPeriodMilliseconds = 1;
             sender._rtoInitialMilliseconds = 1;
             sender._rtoMinimumMilliseconds = 1;
