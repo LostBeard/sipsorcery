@@ -13,7 +13,8 @@
     <Authors>LostBeard (fork of sipsorcery-org/sipsorcery by Aaron Clauson)</Authors>
     <Copyright>Copyright © 2020-2026 Aaron Clauson; fork modifications © 2026 LostBeard</Copyright>
     <Company>SIP Sorcery PTY LTD (original), LostBeard (fork)</Company>
-    <PackageLicenseExpression>BSD-3-Clause</PackageLicenseExpression>
+    <!-- Not the expression BSD-3-Clause: LICENSE.md has an additional restriction (section 2). -->
+    <PackageLicenseFile>LICENSE.md</PackageLicenseFile>
     <Title>SpawnDev.SIPSorceryMedia.Abstractions</Title>
     <Summary>SpawnDev's fork of SIPSorceryMedia.Abstractions. Carries upstream code additions (including VideoCodecsEnum.AV1) that post-date the public 8.0.12 release. Paired with SpawnDev.SIPSorcery.</Summary>
     <Description>SpawnDev's fork of SIPSorceryMedia.Abstractions. Namespace (SIPSorceryMedia.*) and AssemblyName (SIPSorceryMedia.Abstractions) unchanged from upstream - drop-in compatible. Tracks upstream main branch code ahead of the 8.0.12 public nuget.org release (needed because SpawnDev.SIPSorcery uses codecs like AV1 that are only in post-8.0.12 upstream commits).</Description>
@@ -22,12 +23,13 @@
     <PackageProjectUrl>https://github.com/LostBeard/SpawnDev.RTC</PackageProjectUrl>
     <RepositoryUrl>https://github.com/LostBeard/SpawnDev.RTC.git</RepositoryUrl>
 	<PackageReadmeFile>README.md</PackageReadmeFile>
-    <Version>10.0.4</Version>
+    <Version>10.0.5-local.1</Version>
     <AssemblyVersion>10.0.4</AssemblyVersion>
     <FileVersion>10.0.4</FileVersion>
     <RepositoryBranch>master</RepositoryBranch>
     <PackageTags>WebRTC VoIP SIPSorcery Media</PackageTags>
-    <PackageReleaseNotes>-v8.0.12: Added IAudioEndPoint and GotEncodedMediaFrame to IAudioSink.
+    <PackageReleaseNotes>-v10.0.5 (SpawnDev fork): the package names its licence correctly: BSD 3-Clause with an additional restriction, see LICENSE.md.
+-v8.0.12: Added IAudioEndPoint and GotEncodedMediaFrame to IAudioSink.
 -v8.0.10: Change to text encoder interface.
 -v8.0.7: New sampling frequencies and all sipsorcery packages release.
 -v1.2.1: Expose LogFactory signature to generate generic logger. Added .net8.0 target
@@ -43,6 +45,7 @@
   <ItemGroup>
     <None Include="icon-128.png" Pack="true" PackagePath="" />
 	<None Include="README.md" Pack="true" PackagePath="" />
+	<None Include="../../LICENSE.md" Pack="true" PackagePath="" />
   </ItemGroup>
 
   <ItemGroup>

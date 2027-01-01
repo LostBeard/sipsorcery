@@ -15,6 +15,7 @@
     <EmbeddedResource Include="media\testpattern.i420" />
     <None Include="icon-128.png" Pack="true" PackagePath="" />
     <None Include="README.md" Pack="true" PackagePath="" />
+    <None Include="../../LICENSE.md" Pack="true" PackagePath="" />
   </ItemGroup>
 
   <ItemGroup>
@@ -57,7 +58,8 @@
     <NoWarn>$(NoWarn);CS1591;CS1573;CS1587</NoWarn>
     <Authors>LostBeard (fork of sipsorcery-org/sipsorcery by Aaron Clauson, Christophe Irles, Rafael Soares &amp; Contributors)</Authors>
     <Copyright>Copyright © 2010-2026 Aaron Clauson; fork modifications © 2026 LostBeard</Copyright>
-    <PackageLicenseExpression>BSD-3-Clause</PackageLicenseExpression>
+    <!-- Not the expression BSD-3-Clause: LICENSE.md has an additional restriction (section 2). -->
+    <PackageLicenseFile>LICENSE.md</PackageLicenseFile>
     <Title>SpawnDev.SIPSorcery</Title>
     <Summary>SpawnDev's fork of SIPSorcery with targeted browser-WebRTC interop fixes. Namespace and AssemblyName match upstream for drop-in compatibility.</Summary>
     <Description>SpawnDev's fork of SIPSorcery. Drop-in-compatible: namespace (SIPSorcery.*) and AssemblyName (SIPSorcery) are unchanged from upstream. Modifications: SRTP profiles restricted to browser-compatible set (AEAD_AES_128_GCM, AEAD_AES_256_GCM, AES128_CM_HMAC_SHA1_80), proven BouncyCastle DTLS stack preserved instead of SharpSRTP rewrite for Chrome/Firefox/Edge interop, WaitForIceGatheringToComplete option for trickle-less signaling, NetServices cctor guard for browser WASM. Used by SpawnDev.RTC; install directly if you want the same fixes.
@@ -74,9 +76,9 @@
     <RepositoryType>git</RepositoryType>
     <RepositoryBranch>master</RepositoryBranch>
     <PackageTags>SIP WebRTC VoIP RTP SDP STUN ICE SIPSorcery SpawnDev Fork</PackageTags>
-    <PackageReleaseNotes>v10.0.28 (SpawnDev fork): the TURN server answers 508 when its relay ports are all in use, and gives out none outside the range. Full history: CHANGELOG.md.</PackageReleaseNotes>
+    <PackageReleaseNotes>v10.0.28 (SpawnDev fork): the TURN server answers 508 when its relay ports are all in use, and gives out none outside the range. The package names its licence correctly: BSD 3-Clause with an additional restriction, see LICENSE.md. Full history: CHANGELOG.md.</PackageReleaseNotes>
     <NeutralLanguage>en</NeutralLanguage>
-    <Version>10.0.28-local.1</Version>
+    <Version>10.0.28-local.2</Version>
     <!-- AssemblyVersion / FileVersion derive from Version. They were pinned to 10.0.10 by hand and went stale:
          10.0.11 and 10.0.12 shipped reporting 10.0.10 (found 2026-11-29 in a nuget.org consumer check). -->
     <!-- AssemblyName stays as default (SIPSorcery) - matches upstream so source code

@@ -8,6 +8,10 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ## [10.0.28] - SpawnDev fork, not released
 
+### Changed
+- **The packages name their licence correctly.** They said `BSD-3-Clause`, but `LICENSE.md` has an additional restriction in section 2, which was not mentioned. The file is in the packages now (`SpawnDev.SIPSorcery` and
+  `SpawnDev.SIPSorceryMedia.Abstractions` 10.0.5). The licence itself is the same as before.
+
 ### Fixed
 - **TURN server: with every port of `RelayPortRangeStart`-`RelayPortRangeEnd` in use, a client got a relay port outside the range,** which a router that forwards the range does not let through. The
   allocation is refused now with 508 Insufficient Capacity, and a warning is logged, at most once a minute. Expired allocations are removed first.
