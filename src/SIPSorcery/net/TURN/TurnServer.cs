@@ -123,7 +123,8 @@ namespace SIPSorcery.Net
         /// relay sockets are bound within
         /// [<see cref="RelayPortRangeStart"/>, <see cref="RelayPortRangeEnd"/>]
         /// instead of the OS-assigned ephemeral range. Set both ends to make
-        /// relay ports predictable for NAT port-forwarding deployments.
+        /// relay ports predictable for NAT port-forwarding deployments. When every
+        /// port is taken, a new allocation is refused with 508 Insufficient Capacity.
         /// <para>
         /// Default 0 means "no range configured - use OS ephemeral" (existing
         /// behavior; relay socket is bound to <c>IPAddress.Any:0</c>).
@@ -789,6 +790,7 @@ namespace SIPSorcery.Net
             return udp;
         }
 
+        // A socket for a new allocation, or null when a range is configured and every port in it is taken.
         private UdpClient CreateRelaySocket()
         {
             var start = _config.RelayPortRangeStart;
@@ -800,6 +802,26 @@ namespace SIPSorcery.Net
                 return WithoutConnReset(new UdpClient(new IPEndPoint(IPAddress.Any, 0)));
             }
 
+            var socket = FreeSocketInRange(start, end);
+            if (socket == null)
+            {
+                // Expired allocations keep their ports until the timer's next round: now they are needed.
+                CleanExpiredAllocations(null);
+                socket = FreeSocketInRange(start, end);
+            }
+            if (socket == null && DateTime.UtcNow - _rangeFullLogged > TimeSpan.FromMinutes(1))
+            {
+                _rangeFullLogged = DateTime.UtcNow;
+                logger.LogWarning("TURN: all relay ports {Start}-{End} are in use ({Allocations} allocations), new ones are refused with 508.",
+                    start, end, _allocations.Count);
+            }
+            return socket;
+        }
+
+        private DateTime _rangeFullLogged = DateTime.MinValue;
+
+        private UdpClient FreeSocketInRange(int start, int end)
+        {
             // Walk the range from a random offset so concurrent allocations don't
             // always collide on the low end. Limited to rangeSize attempts total.
             var rangeSize = end - start + 1;
@@ -817,10 +839,7 @@ namespace SIPSorcery.Net
                 }
             }
 
-            logger.LogWarning(
-                "TURN: relay port range {Start}-{End} exhausted; falling back to OS ephemeral.",
-                start, end);
-            return WithoutConnReset(new UdpClient(new IPEndPoint(IPAddress.Any, 0)));
+            return null;
         }
 
         private readonly Random _rng = new Random();
@@ -978,9 +997,16 @@ namespace SIPSorcery.Net
             // Create UDP relay socket. When RelayPortRangeStart/End are set, pick
             // a port from that range instead of the OS ephemeral range - needed
             // for NAT port-forwarding deployments where only a known range is
-            // forwarded to the host. Falls back to port 0 (OS ephemeral) when
-            // the range is unset or exhausted under contention.
+            // forwarded to the host.
             var relaySocket = CreateRelaySocket();
+            if (relaySocket == null)
+            {
+                // RFC 8656 Section 7.2: no relayed address is available. A port outside the range would look like one and reach nobody.
+                var errResponse = new STUNMessage(STUNMessageTypesEnum.AllocateErrorResponse);
+                errResponse.Header.TransactionId = request.Header.TransactionId;
+                errResponse.Attributes.Add(BuildErrorCodeAttribute(508, "Insufficient Capacity"));
+                return (errResponse, true);
+            }
             var relayEndpoint = (IPEndPoint)relaySocket.Client.LocalEndPoint;
 
             allocation = new TurnAllocation

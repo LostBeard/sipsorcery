@@ -48,7 +48,7 @@ namespace SIPSorcery.Net.UnitTests
             }
         }
 
-        private (TurnServer server, int port) CreateTurnServer(bool enableTcp = true, bool enableUdp = false)
+        private (TurnServer server, int port) CreateTurnServer(bool enableTcp = true, bool enableUdp = false, int relayPort = 0)
         {
             // Use port 0 to let the OS assign a free port, then read it back.
             // Since TurnServer requires a specific port, find a free one first.
@@ -69,6 +69,8 @@ namespace SIPSorcery.Net.UnitTests
                 Realm = TEST_REALM,
                 RelayAddress = IPAddress.Loopback,
                 DefaultLifetimeSeconds = 600,
+                RelayPortRangeStart = relayPort,
+                RelayPortRangeEnd = relayPort,
             };
 
             var server = new TurnServer(config);
@@ -310,6 +312,44 @@ namespace SIPSorcery.Net.UnitTests
 
             // Expiry should have been extended
             Assert.True(allocationBefore.Expiry > expiryBefore);
+        }
+
+        /// <summary>
+        /// When every port of the configured range is taken, a new allocation is refused with 508 (RFC 8656 Section 7.2). Until 10.0.27 it
+        /// got a port outside the range, which a router does not forward: an address that reaches nobody. An allocation that has expired
+        /// makes room at once, one that is deleted too.
+        /// </summary>
+        [Fact]
+        public async Task FullRelayRangeRefusesWith508()
+        {
+            logger.LogDebug("--> {MethodName}", System.Reflection.MethodBase.GetCurrentMethod().Name);
+
+            int relayPort;
+            using (var free = new UdpClient(new IPEndPoint(IPAddress.Any, 0))) relayPort = ((IPEndPoint)free.Client.LocalEndPoint).Port;
+            var (server, port) = CreateTurnServer(relayPort: relayPort);
+            var hmacKey = ComputeHmacKey(TEST_USERNAME, TEST_REALM, TEST_PASSWORD);
+
+            using var first = await ConnectTcpClient(port);
+            Assert.Equal(STUNMessageTypesEnum.AllocateSuccessResponse, (await AllocateWithAuth(first.GetStream(), hmacKey)).Header.MessageType);
+            Assert.Equal(relayPort, server.Allocations.Values.Single().RelayEndPoint.Port);
+
+            using var second = await ConnectTcpClient(port);
+            var refused = await AllocateWithAuth(second.GetStream(), hmacKey);
+            Assert.Equal(STUNMessageTypesEnum.AllocateErrorResponse, refused.Header.MessageType);
+            var code = refused.Attributes.Single(a => a.AttributeType == STUNAttributeTypesEnum.ErrorCode).Value;
+            Assert.Equal(508, code[2] * 100 + code[3]);
+            Assert.Single(server.Allocations);
+
+            // The first one has run out; the timer has not come round yet.
+            server.Allocations.Values.Single().Expiry = DateTime.UtcNow.AddSeconds(-1);
+            Assert.Equal(STUNMessageTypesEnum.AllocateSuccessResponse, (await AllocateWithAuth(second.GetStream(), hmacKey)).Header.MessageType);
+
+            var delete = new STUNMessage(STUNMessageTypesEnum.Refresh);
+            delete.Attributes.Add(new STUNAttribute(STUNAttributeTypesEnum.Lifetime, (uint)0));
+            await SendStunMessage(second.GetStream(), delete, hmacKey);
+            Assert.Equal(STUNMessageTypesEnum.RefreshSuccessResponse, (await ReceiveStunMessage(second.GetStream())).Header.MessageType);
+            using var third = await ConnectTcpClient(port);
+            Assert.Equal(STUNMessageTypesEnum.AllocateSuccessResponse, (await AllocateWithAuth(third.GetStream(), hmacKey)).Header.MessageType);
         }
 
         /// <summary>
