@@ -6,6 +6,12 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
+## [10.0.28] - SpawnDev fork, not released
+
+### Fixed
+- **TURN server: with every port of `RelayPortRangeStart`-`RelayPortRangeEnd` in use, a client got a relay port outside the range,** which a router that forwards the range does not let through. The
+  allocation is refused now with 508 Insufficient Capacity, and a warning is logged, at most once a minute. Expired allocations are removed first.
+
 ## [10.0.27] - SpawnDev fork (2026-12-31)
 
 ### Fixed
