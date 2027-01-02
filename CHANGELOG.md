@@ -6,7 +6,7 @@ Format: version entries newest first, SpawnDev-fork lines only unless explicitly
 
 ---
 
-## [10.0.28] - SpawnDev fork, not released
+## [10.0.28] - SpawnDev fork - 2027-01-01
 
 ### Changed
 - **The packages name their licence correctly.** They said `BSD-3-Clause`, but `LICENSE.md` has an additional restriction in section 2, which was not mentioned. The file is in the packages now (`SpawnDev.SIPSorcery` and

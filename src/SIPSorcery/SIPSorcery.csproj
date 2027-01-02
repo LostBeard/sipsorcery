@@ -78,7 +78,7 @@
     <PackageTags>SIP WebRTC VoIP RTP SDP STUN ICE SIPSorcery SpawnDev Fork</PackageTags>
     <PackageReleaseNotes>v10.0.28 (SpawnDev fork): the TURN server answers 508 when its relay ports are all in use, and gives out none outside the range. The package names its licence correctly: BSD 3-Clause with an additional restriction, see LICENSE.md. Full history: CHANGELOG.md.</PackageReleaseNotes>
     <NeutralLanguage>en</NeutralLanguage>
-    <Version>10.0.28-local.2</Version>
+    <Version>10.0.28</Version>
     <!-- AssemblyVersion / FileVersion derive from Version. They were pinned to 10.0.10 by hand and went stale:
          10.0.11 and 10.0.12 shipped reporting 10.0.10 (found 2026-11-29 in a nuget.org consumer check). -->
     <!-- AssemblyName stays as default (SIPSorcery) - matches upstream so source code
